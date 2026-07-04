@@ -1,3 +1,4 @@
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../theme/app_theme.dart';
@@ -16,40 +17,75 @@ Color? parseHexColor(String? value) {
   return intVal == null ? null : Color(intVal);
 }
 
-/// Circular avatar showing the first initial over [avatarColor]
-/// (falls back to the brand gradient). Ported from components/Avatar.tsx.
-class Avatar extends StatelessWidget {
+/// Circular avatar with network image or navy→blue gradient fallback.
+/// Same public API as original Avatar.
+class Avatar extends StatefulWidget {
   final String name;
   final String? avatarColor;
+  final String? avatarUrl;
   final double size;
 
   const Avatar({
     super.key,
     required this.name,
     this.avatarColor,
+    this.avatarUrl,
     this.size = 40,
   });
 
   @override
+  State<Avatar> createState() => _AvatarState();
+}
+
+class _AvatarState extends State<Avatar> {
+  bool _hover = false;
+
+  @override
   Widget build(BuildContext context) {
-    final color = parseHexColor(avatarColor);
-    final initial = name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase();
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: color,
-        gradient: color == null ? kBrandGradient : null,
-      ),
-      child: Text(
-        initial,
-        style: TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.w700,
-          fontSize: size * 0.42,
+    final color = parseHexColor(widget.avatarColor);
+    final initial = widget.name.trim().isEmpty
+        ? '?'
+        : widget.name.trim()[0].toUpperCase();
+    final hasImage = widget.avatarUrl != null && widget.avatarUrl!.isNotEmpty;
+    final imageProvider = hasImage
+        ? CachedNetworkImageProvider(widget.avatarUrl!)
+        : null;
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        width: widget.size,
+        height: widget.size,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: color,
+          gradient: color == null && !hasImage ? kBrandGradient : null,
+          image: imageProvider != null
+              ? DecorationImage(image: imageProvider, fit: BoxFit.cover)
+              : null,
+          border: Border.all(
+            color: _hover
+                ? AppColors.primary
+                : (Theme.of(context).brightness == Brightness.dark
+                    ? AppColors.darkBorder
+                    : AppColors.border),
+            width: _hover ? 2 : 1.5,
+          ),
+          boxShadow: _hover ? AppShadows.card : null,
         ),
+        child: hasImage
+            ? null
+            : Text(
+                initial,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w700,
+                  fontSize: widget.size * 0.42,
+                ),
+              ),
       ),
     );
   }

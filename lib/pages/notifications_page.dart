@@ -1,14 +1,18 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
 
 import '../models/models.dart';
 import '../services/courses_api.dart';
 import '../theme/app_theme.dart';
+import '../theme/responsive.dart';
+import '../widgets/aurora_background.dart';
+import '../widgets/glass_card.dart';
 import '../widgets/navbar.dart';
 import '../widgets/spinner.dart';
 import '../widgets/toast.dart';
 
-/// Full notifications list — ported from pages/NotificationsPage.tsx.
+/// Full notifications list — ListView body directly, overflow-safe.
 class NotificationsPage extends StatefulWidget {
   const NotificationsPage({super.key});
 
@@ -65,68 +69,114 @@ class _NotificationsPageState extends State<NotificationsPage> {
 
   @override
   Widget build(BuildContext context) {
+    final pad = responsivePadding(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
     return AppScaffold(
-      body: _loading
-          ? const Center(child: Spinner(size: 32))
-          : Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 760),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 20, vertical: 28),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          const Text('Notifications',
-                              style: TextStyle(
-                                  fontSize: 28,
-                                  fontWeight: FontWeight.w800)),
-                          const Spacer(),
-                          TextButton(
-                              onPressed: _markAll,
-                              child: const Text('Mark all read')),
-                          TextButton(
-                            onPressed: _clear,
-                            child: const Text('Clear all',
-                                style:
-                                    TextStyle(color: AppColors.red500)),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Expanded(
-                        child: _items.isEmpty
-                            ? const Center(
-                                child: Text('No notifications yet',
-                                    style: TextStyle(
-                                        color: AppColors.ink500)),
-                              )
-                            : ListView.separated(
-                                itemCount: _items.length,
-                                separatorBuilder: (_, __) =>
-                                    const SizedBox(height: 10),
-                                itemBuilder: (context, i) {
-                                  final n = _items[i];
-                                  return _NotificationTile(
-                                    notification: n,
-                                    onTap: () {
-                                      _markRead(n);
-                                      if (n.lectureId != null) {
-                                        context.go(
-                                            '/lectures/${n.lectureId}');
-                                      }
-                                    },
-                                  );
-                                },
+      body: AuroraBackground(
+        child: _loading
+            ? const Center(child: Spinner(size: 32))
+            : Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 800),
+                  child: ListView.builder(
+                    padding: pad,
+                    itemCount: _items.isEmpty ? 2 : _items.length + 1,
+                    itemBuilder: (context, index) {
+                      if (index == 0) {
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 16.0),
+                          child: Row(
+                            children: [
+                              const Expanded(
+                                child: Text(
+                                  'Notifications',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 24,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
                               ),
-                      ),
-                    ],
+                              TextButton(
+                                onPressed: _markAll,
+                                child: const Text('Mark read', style: TextStyle(fontSize: 12)),
+                              ),
+                              const SizedBox(width: 8),
+                              TextButton(
+                                onPressed: _clear,
+                                style: TextButton.styleFrom(foregroundColor: AppColors.error),
+                                child: const Text('Clear all', style: TextStyle(fontSize: 12)),
+                              ),
+                            ],
+                          ),
+                        );
+                      }
+
+                      if (_items.isEmpty) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 64),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.notifications_off_outlined,
+                                  size: 48,
+                                  color: isDark ? AppColors.darkTextSecondary : AppColors.textSecondary,
+                                ),
+                                const SizedBox(height: 12),
+                                const Text(
+                                  'No notifications yet',
+                                  style: TextStyle(fontSize: 16),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }
+
+                      final n = _items[index - 1];
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: _NotificationTile(
+                          notification: n,
+                          onTap: () {
+                            _markRead(n);
+                            if (n.lectureId != null) {
+                              final router = GoRouter.of(context);
+                              LecturesApi.access(n.lectureId!)
+                                  .then((accessRes) {
+                                final l = accessRes.lecture;
+                                if (l.type == LectureType.live ||
+                                    l.type == LectureType.stream) {
+                                  router.go('/live/${l.id}');
+                                } else {
+                                  router.go('/lectures/${l.id}');
+                                }
+                              }).catchError((_) {
+                                router.go('/lectures/${n.lectureId}');
+                              });
+                            } else {
+                              final parts = (n.body ?? '').split('|');
+                              if (parts.length > 1) {
+                                final path = parts[1].trim();
+                                if (path.startsWith('/')) {
+                                  context.go(path);
+                                }
+                              }
+                            }
+                          },
+                        )
+                            .animate(delay: Duration(milliseconds: 30 * (index - 1)))
+                            .fadeIn(duration: 350.ms)
+                            .slideY(begin: 0.08, end: 0, curve: Curves.easeOutCubic),
+                      );
+                    },
                   ),
                 ),
               ),
-            ),
+      ),
     );
   }
 }
@@ -134,65 +184,93 @@ class _NotificationsPageState extends State<NotificationsPage> {
 class _NotificationTile extends StatelessWidget {
   final AppNotification notification;
   final VoidCallback onTap;
-  const _NotificationTile(
-      {required this.notification, required this.onTap});
+
+  const _NotificationTile({required this.notification, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final n = notification;
     final parts = (n.body ?? '').split('|');
     final body = parts.first.trim();
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.lg),
-      child: Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: n.isRead
-              ? AppColors.surface
-              : AppColors.brand50.withOpacity(0.7),
-          borderRadius: BorderRadius.circular(AppRadius.lg),
-          border: Border.all(
-              color: n.isRead ? AppColors.line : AppColors.brand100),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 38,
-              height: 38,
-              decoration: BoxDecoration(
-                color: AppColors.brand50,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: const Icon(Icons.notifications_rounded,
-                  color: AppColors.brand600, size: 20),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return Semantics(
+      label: n.title,
+      button: true,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        child: Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: n.isRead
+                ? (isDark ? AppColors.darkSurface : AppColors.surface)
+                : (isDark ? AppColors.darkSurface.withOpacity(0.8) : AppColors.brand50.withOpacity(0.6)),
+            borderRadius: BorderRadius.circular(AppRadius.lg),
+            border: Border.all(
+              color: n.isRead
+                  ? (isDark ? AppColors.darkBorder : AppColors.border)
+                  : AppColors.primary.withOpacity(0.3),
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(n.title,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 14.5)),
-                  if (body.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(body,
-                        style: const TextStyle(
-                            fontSize: 13, color: AppColors.ink500)),
-                  ],
-                ],
-              ),
-            ),
-            if (!n.isRead)
+            boxShadow: AppShadows.card,
+          ),
+          child: Row(
+            children: [
               Container(
-                width: 8,
-                height: 8,
-                decoration: const BoxDecoration(
-                    color: AppColors.brand500, shape: BoxShape.circle),
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  gradient: n.isRead ? null : kBrandGradient,
+                  color: n.isRead ? (isDark ? AppColors.darkBorder : const Color(0xFFF1F5F9)) : null,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  Icons.notifications_rounded,
+                  color: n.isRead
+                      ? (isDark ? AppColors.darkTextSecondary : AppColors.textSecondary)
+                      : Colors.white,
+                  size: 20,
+                ),
               ),
-          ],
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      n.title,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14.5,
+                        color: n.isRead
+                            ? (isDark ? AppColors.darkTextPrimary : AppColors.textPrimary)
+                            : AppColors.primary,
+                      ),
+                    ),
+                    if (body.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        body,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: isDark ? AppColors.darkTextSecondary : AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (!n.isRead)
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: const BoxDecoration(
+                    color: AppColors.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

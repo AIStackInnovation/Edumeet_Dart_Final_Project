@@ -1,17 +1,22 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
 
 import '../models/models.dart';
 import '../services/courses_api.dart';
 import '../theme/app_theme.dart';
+import '../theme/motion.dart';
+import '../theme/responsive.dart';
 import '../widgets/app_input.dart';
+import '../widgets/aurora_background.dart';
 import '../widgets/course_card.dart';
 import '../widgets/navbar.dart';
+import '../widgets/particle_background.dart';
 import '../widgets/skeleton.dart';
 
-/// Course catalog with search + category filter — ported from pages/CatalogPage.tsx.
+/// Course catalog — fully responsive grid (1/2/3/4 cols).
 class CatalogPage extends StatefulWidget {
   const CatalogPage({super.key});
 
@@ -50,7 +55,6 @@ class _CatalogPageState extends State<CatalogPage> {
       if (!mounted) return;
       setState(() {
         _courses = courses;
-        // Only widen the category list (don't shrink while filtering).
         if (cats.length > _categories.length) _categories = cats;
         _loading = false;
       });
@@ -67,152 +71,263 @@ class _CatalogPageState extends State<CatalogPage> {
 
   @override
   Widget build(BuildContext context) {
+    final pad = responsivePadding(context);
+    final hPad = pad.horizontal / 2;
+
     return AppScaffold(
-      body: LayoutBuilder(builder: (context, constraints) {
-        final width = constraints.maxWidth;
-        final cols = width > 1100
-            ? 3
-            : width > 720
-                ? 2
-                : 1;
-        return SingleChildScrollView(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1120),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                    horizontal: 20, vertical: 28),
+      body: AuroraBackground(
+        child: ParticleBackground(
+          child: ResponsiveBuilder(
+        builder: (context, size, constraints) {
+          final w = constraints.maxWidth;
+          final cols = w < 600 ? 1 : (w < 900 ? 2 : (w < 1280 ? 3 : 4));
+
+          return SingleChildScrollView(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: kContentMaxWidth),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('Explore courses',
-                        style: TextStyle(
-                            fontSize: 28, fontWeight: FontWeight.w800)),
-                    const SizedBox(height: 4),
-                    const Text('Find your next skill from expert-led courses.',
-                        style: TextStyle(color: AppColors.ink500)),
-                    const SizedBox(height: 20),
-                    AppInput(
-                      hint: 'Search courses...',
-                      prefix: const Icon(Icons.search,
-                          color: AppColors.ink400),
-                      onChanged: _onSearch,
-                    ),
-                    const SizedBox(height: 14),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
+                    // ── Gradient header ──────────────────────────────────
+                    Container(
+                      width: double.infinity,
+                      decoration:
+                          BoxDecoration(gradient: kBrandGradient),
+                      padding: EdgeInsets.fromLTRB(
+                          hPad, size == ScreenSize.mobile ? 24 : 32,
+                          hPad, size == ScreenSize.mobile ? 20 : 32),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          for (final cat in _categories)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: ChoiceChip(
-                                label: Text(cat),
-                                selected: _category == cat,
-                                onSelected: (_) {
-                                  setState(() => _category = cat);
-                                  _fetch();
-                                },
-                                selectedColor: AppColors.brand500,
-                                labelStyle: TextStyle(
-                                  color: _category == cat
-                                      ? Colors.white
-                                      : AppColors.ink700,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                                backgroundColor: AppColors.surface,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius:
-                                      BorderRadius.circular(999),
-                                  side: const BorderSide(
-                                      color: AppColors.line),
+                          Text(
+                            'Explore Courses',
+                            style: TextStyle(
+                              fontSize:
+                                  size == ScreenSize.mobile ? 24.0 : 30.0,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          )
+                              .animate()
+                              .fadeIn(duration: Motion.slow)
+                              .slideY(begin: 0.2, end: 0, duration: Motion.slow, curve: Motion.standard),
+                          const SizedBox(height: 5),
+                          const Text(
+                            'Find your next skill from expert-led courses.',
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 14,
+                            ),
+                          ).animate(delay: Motion.stagger).fadeIn(duration: Motion.slow),
+                          const SizedBox(height: 18),
+                          AppInput(
+                            hint: 'Search courses...',
+                            prefix: const Icon(Icons.search,
+                                color: AppColors.ink400, size: 20),
+                            onChanged: _onSearch,
+                          ).animate(delay: Motion.stagger * 2).fadeIn(duration: Motion.slow),
+                        ],
+                      ),
+                    ),
+
+                    // ── Category chips ───────────────────────────────────
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 6),
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (final cat in _categories)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: _CategoryChip(
+                                  label: cat,
+                                  selected: _category == cat,
+                                  onTap: () {
+                                    setState(() => _category = cat);
+                                    _fetch();
+                                  },
                                 ),
                               ),
-                            ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 24),
-                    if (_loading)
-                      GridView.count(
-                        crossAxisCount: cols,
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        mainAxisSpacing: 18,
-                        crossAxisSpacing: 18,
-                        childAspectRatio: 0.78,
-                        children: List.generate(
-                          6,
-                          (_) => Container(
-                            decoration: BoxDecoration(
-                              color: AppColors.surface,
-                              borderRadius:
-                                  BorderRadius.circular(AppRadius.xl2),
-                              border:
-                                  Border.all(color: AppColors.line),
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: Column(
-                              crossAxisAlignment:
-                                  CrossAxisAlignment.start,
-                              children: [
-                                const Skeleton(
-                                    height: 150,
-                                    radius: BorderRadius.zero),
-                                Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: const [
-                                      Skeleton(width: 80, height: 14),
-                                      SizedBox(height: 10),
-                                      Skeleton(height: 16),
-                                      SizedBox(height: 8),
-                                      Skeleton(width: 120, height: 14),
-                                    ],
+
+                    // ── Grid ─────────────────────────────────────────────
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                          hPad, 10, hPad, size == ScreenSize.mobile ? 24 : 40),
+                      child: _loading
+                          ? _SkeletonGrid(cols: cols)
+                          : _courses.isEmpty
+                              ? const Padding(
+                                  padding: EdgeInsets.symmetric(vertical: 72),
+                                  child: Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.search_off_rounded,
+                                            size: 48,
+                                            color: AppColors.ink300),
+                                        SizedBox(height: 12),
+                                        Text(
+                                          'No courses found.',
+                                          style: TextStyle(
+                                              color: AppColors.ink500,
+                                              fontSize: 16),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      )
-                    else if (_courses.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 60),
-                        child: Center(
-                          child: Text('No courses found.',
-                              style:
-                                  TextStyle(color: AppColors.ink500)),
-                        ),
-                      )
-                    else
-                      GridView.count(
-                        crossAxisCount: cols,
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        mainAxisSpacing: 18,
-                        crossAxisSpacing: 18,
-                        childAspectRatio: 0.78,
-                        children: [
-                          for (final c in _courses)
-                            CourseCard(
-                              course: c,
-                              onTap: () async {
-                                await context.push('/courses/${c.id}');
-                                _fetch();
-                              },
-                            ),
-                        ],
-                      ),
+                                )
+                              : cols == 1
+                                  ? ListView.separated(
+                                      shrinkWrap: true,
+                                      physics: const NeverScrollableScrollPhysics(),
+                                      itemCount: _courses.length,
+                                      separatorBuilder: (_, __) => const SizedBox(height: 18),
+                                      itemBuilder: (ctx, i) => CourseCard(
+                                        course: _courses[i],
+                                        index: i,
+                                        onTap: () async {
+                                          await context.push('/courses/${_courses[i].id}');
+                                          _fetch();
+                                        },
+                                      ),
+                                    )
+                                  : GridView.builder(
+                                      shrinkWrap: true,
+                                      physics: const NeverScrollableScrollPhysics(),
+                                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                                        crossAxisCount: cols,
+                                        mainAxisSpacing: 18,
+                                        crossAxisSpacing: 18,
+                                        childAspectRatio: cols == 2 ? 0.70 : 0.68,
+                                      ),
+                                      itemCount: _courses.length,
+                                      itemBuilder: (ctx, i) => CourseCard(
+                                        course: _courses[i],
+                                        index: i,
+                                        onTap: () async {
+                                          await context.push('/courses/${_courses[i].id}');
+                                          _fetch();
+                                        },
+                                      ),
+                                    ),
+                    ),
                   ],
                 ),
               ),
             ),
+          );
+        },
+      ),
+    ),
+    ),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Category chip
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _CategoryChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _CategoryChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return PressableScale(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: Motion.fast,
+        curve: Motion.standard,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        decoration: BoxDecoration(
+          gradient: selected ? kBrandGradient : null,
+          color: selected ? null : (isDark ? AppColors.darkSurface : AppColors.surface),
+          borderRadius: BorderRadius.circular(AppRadius.pill),
+          border: Border.all(
+            color: selected ? Colors.transparent : (isDark ? AppColors.darkLine : AppColors.line),
           ),
-        );
-      }),
+          boxShadow: selected ? AppShadows.glow : null,
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? Colors.white : (isDark ? Colors.white70 : AppColors.ink700),
+            fontWeight: FontWeight.w600,
+            fontSize: 13,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Skeleton grid
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _SkeletonGrid extends StatelessWidget {
+  final int cols;
+  const _SkeletonGrid({required this.cols});
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return GridView.builder(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: cols,
+        mainAxisSpacing: 18,
+        crossAxisSpacing: 18,
+        childAspectRatio: 0.78,
+      ),
+      itemCount: 6,
+      itemBuilder: (_, i) => Container(
+        decoration: BoxDecoration(
+          color: isDark ? AppColors.darkSurface : AppColors.surface,
+          borderRadius: BorderRadius.circular(AppRadius.lg),
+          border: Border.all(color: isDark ? AppColors.darkBorder : AppColors.border),
+          boxShadow: AppShadows.card,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Skeleton(height: 140, radius: BorderRadius.zero),
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: const [
+                  Skeleton(width: 70, height: 13),
+                  SizedBox(height: 8),
+                  Skeleton(height: 15),
+                  SizedBox(height: 5),
+                  Skeleton(height: 13),
+                  SizedBox(height: 10),
+                  Skeleton(width: 100, height: 12),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

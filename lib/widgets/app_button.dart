@@ -1,14 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 
 import '../theme/app_theme.dart';
+import '../theme/motion.dart';
 import 'spinner.dart';
 
 enum ButtonVariant { primary, secondary, danger, ghost }
 
 enum ButtonSize { sm, md, lg }
 
-/// Button — ported from components/ui/Button.tsx (variants + sizes + loading).
-class AppButton extends StatelessWidget {
+/// Premium animated button adhering to design system.
+class AppButton extends StatefulWidget {
   final Widget child;
   final VoidCallback? onPressed;
   final ButtonVariant variant;
@@ -29,87 +31,160 @@ class AppButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    final disabled = onPressed == null || loading;
+  State<AppButton> createState() => _AppButtonState();
+}
 
+class _AppButtonState extends State<AppButton> with SingleTickerProviderStateMixin {
+  bool _hover = false;
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = widget.onPressed == null || widget.loading;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    // ── Heights and Font Sizes ───────────────────────────────────────────────
+    double height;
     EdgeInsets padding;
     double fontSize;
-    switch (size) {
+    switch (widget.size) {
       case ButtonSize.sm:
-        padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 8);
-        fontSize = 13;
-        break;
-      case ButtonSize.lg:
-        padding = const EdgeInsets.symmetric(horizontal: 24, vertical: 15);
-        fontSize = 16;
+        height = 36.0;
+        padding = const EdgeInsets.symmetric(horizontal: 12);
+        fontSize = 13.0;
         break;
       case ButtonSize.md:
-        padding = const EdgeInsets.symmetric(horizontal: 18, vertical: 12);
+        height = 44.0;
+        padding = const EdgeInsets.symmetric(horizontal: 16);
         fontSize = 14.5;
+        break;
+      case ButtonSize.lg:
+        height = 52.0;
+        padding = const EdgeInsets.symmetric(horizontal: 24);
+        fontSize = 16.0;
+        break;
     }
 
+    // ── Variant Styles ───────────────────────────────────────────────────────
     Color? bg;
     Gradient? gradient;
     Color fg;
     BoxBorder? border;
     List<BoxShadow>? shadow;
-    switch (variant) {
+
+    switch (widget.variant) {
       case ButtonVariant.primary:
         gradient = kBrandGradient;
         fg = Colors.white;
-        shadow = AppShadows.glow;
+        shadow = disabled ? null : (_hover ? AppShadows.glow : AppShadows.card);
+        if (_hover && !disabled) {
+          gradient = const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF4F46E5), Color(0xFF7C3AED), Color(0xFF9333EA)],
+          );
+        }
         break;
+
       case ButtonVariant.secondary:
-        bg = AppColors.surface;
-        fg = AppColors.ink900;
-        border = Border.all(color: AppColors.line);
+        bg = isDark ? AppColors.darkSurface : Colors.white;
+        fg = isDark ? Colors.white : AppColors.textPrimary;
+        border = Border.all(
+          color: _hover && !disabled
+              ? AppColors.primary
+              : (isDark ? AppColors.darkBorder : AppColors.border),
+          width: 1.0,
+        );
+        if (_hover && !disabled) {
+          bg = isDark ? Colors.white.withOpacity(0.05) : AppColors.background;
+        }
+        shadow = disabled ? null : AppShadows.card;
         break;
-      case ButtonVariant.danger:
-        bg = AppColors.red500;
-        fg = Colors.white;
-        break;
+
       case ButtonVariant.ghost:
-        bg = Colors.transparent;
-        fg = AppColors.ink700;
+        bg = _hover && !disabled
+            ? (isDark ? Colors.white.withOpacity(0.08) : const Color(0xFFF1F5F9))
+            : Colors.transparent;
+        fg = isDark ? Colors.white70 : AppColors.textSecondary;
+        break;
+
+      case ButtonVariant.danger:
+        bg = _hover && !disabled ? const Color(0xFFDC2626) : AppColors.error;
+        fg = Colors.white;
+        shadow = disabled ? null : AppShadows.card;
         break;
     }
 
+    // ── Content ──────────────────────────────────────────────────────────────
     Widget content = Row(
-      mainAxisSize: fullWidth ? MainAxisSize.max : MainAxisSize.min,
+      mainAxisSize: MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        if (loading) ...[
-          Spinner(size: fontSize, color: fg, strokeWidth: 2),
+        if (widget.loading) ...[
+          SizedBox(
+            width: fontSize,
+            height: fontSize,
+            child: Spinner(size: fontSize, color: fg, strokeWidth: 1.5),
+          ),
           const SizedBox(width: 8),
-        ] else if (icon != null) ...[
-          Icon(icon, size: fontSize + 2, color: fg),
+        ] else if (widget.icon != null) ...[
+          Icon(widget.icon, size: fontSize + 2, color: fg),
           const SizedBox(width: 8),
         ],
-        DefaultTextStyle.merge(
-          style: TextStyle(
-              color: fg, fontSize: fontSize, fontWeight: FontWeight.w600),
-          child: child,
+        AnimatedSize(
+          duration: 150.ms,
+          curve: Curves.easeInOut,
+          child: DefaultTextStyle.merge(
+            style: TextStyle(
+              color: fg,
+              fontSize: fontSize,
+              fontWeight: FontWeight.w600,
+            ),
+            child: widget.child,
+          ),
         ),
       ],
     );
 
-    return Opacity(
-      opacity: disabled ? 0.6 : 1,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          onTap: disabled ? null : onPressed,
-          child: Ink(
-            padding: padding,
-            decoration: BoxDecoration(
-              color: bg,
-              gradient: gradient,
-              border: border,
-              borderRadius: BorderRadius.circular(AppRadius.md),
-              boxShadow: disabled ? null : shadow,
+    final scale = _pressed ? 0.97 : 1.0;
+
+    return Semantics(
+      button: true,
+      enabled: !disabled,
+      child: Opacity(
+        opacity: disabled ? 0.6 : 1.0,
+        child: MouseRegion(
+          cursor: disabled ? SystemMouseCursors.forbidden : SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hover = true),
+          onExit: (_) => setState(() {
+            _hover = false;
+            _pressed = false;
+          }),
+          child: GestureDetector(
+            onTapDown: (_) => setState(() => _pressed = true),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTapCancel: () => setState(() => _pressed = false),
+            onTap: disabled ? null : widget.onPressed,
+            child: AnimatedScale(
+              scale: scale,
+              duration: 150.ms,
+              curve: Curves.easeInOut,
+              child: Container(
+                height: height,
+                width: widget.fullWidth ? double.infinity : null,
+                padding: padding,
+                decoration: BoxDecoration(
+                  color: bg,
+                  gradient: gradient,
+                  border: border,
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                  boxShadow: shadow,
+                ),
+                child: Center(
+                  child: content,
+                ),
+              ),
             ),
-            child: Center(widthFactor: fullWidth ? null : 1, child: content),
           ),
         ),
       ),

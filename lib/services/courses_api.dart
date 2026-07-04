@@ -18,7 +18,17 @@ String formatPrice(int cents) {
 class CourseDetail {
   final Course course;
   final bool isEnrolled;
-  CourseDetail({required this.course, required this.isEnrolled});
+  /// Date the current user purchased this course (null if not enrolled).
+  final DateTime? purchasedAt;
+  final String? enrollmentStatus;
+  final DateTime? expiresAt;
+  CourseDetail({
+    required this.course,
+    required this.isEnrolled,
+    this.purchasedAt,
+    this.enrollmentStatus,
+    this.expiresAt,
+  });
 }
 
 class LectureAccess {
@@ -61,9 +71,18 @@ class CoursesApi {
 
   static Future<CourseDetail> get(String id) async {
     final res = asMap(await Api.get('/courses/$id'));
+    DateTime? purchasedAt;
+    final pAt = res['purchasedAt'];
+    if (pAt != null) purchasedAt = DateTime.tryParse(pAt.toString());
+    DateTime? expiresAt;
+    final eAt = res['expiresAt'];
+    if (eAt != null) expiresAt = DateTime.tryParse(eAt.toString());
     return CourseDetail(
       course: Course.fromJson(asMap(res['course'])),
       isEnrolled: res['isEnrolled'] == true,
+      purchasedAt: purchasedAt,
+      enrollmentStatus: res['enrollmentStatus']?.toString(),
+      expiresAt: expiresAt,
     );
   }
 
@@ -92,8 +111,10 @@ class CoursesApi {
 
   static Future<Lecture> addLecture(
       String courseId, Map<String, dynamic> body) async {
-    final res = await Api.post('/courses/$courseId/lectures', body);
-    return Lecture.fromJson(asMap(res));
+    final res = asMap(await Api.post('/courses/$courseId/lectures', body));
+    // Server returns { lecture: { ... } }
+    final lectureMap = res.containsKey('lecture') ? asMap(res['lecture']) : res;
+    return Lecture.fromJson(lectureMap);
   }
 }
 
@@ -105,7 +126,11 @@ class LecturesApi {
 
   static Future<void> delete(String id) => Api.delete('/lectures/$id');
 
-  static Future<void> goLive(String id) => Api.post('/lectures/$id/go-live');
+  static Future<Lecture> goLive(String id) async {
+    final res = asMap(await Api.post('/lectures/$id/go-live'));
+    final lectureMap = res.containsKey('lecture') ? asMap(res['lecture']) : res;
+    return Lecture.fromJson(lectureMap);
+  }
 
   static Future<void> end(String id) => Api.post('/lectures/$id/end');
 
@@ -121,16 +146,8 @@ class LecturesApi {
 
 class EnrollmentsApi {
   static Future<List<Enrollment>> library() async {
-    final res = await Api.get('/enrollments/library');
-    return asList(res).map(Enrollment.fromJson).toList();
-  }
-
-  static Future<Map<String, dynamic>> checkout(String courseId) async {
-    return asMap(await Api.post('/enrollments/checkout', {'courseId': courseId}));
-  }
-
-  static Future<Map<String, dynamic>> confirm(String paymentId) async {
-    return asMap(await Api.post('/enrollments/confirm', {'paymentId': paymentId}));
+    final res = asMap(await Api.get('/enrollments/library'));
+    return asList(res['enrollments']).map(Enrollment.fromJson).toList();
   }
 }
 
@@ -146,7 +163,7 @@ class NotificationsApi {
     return NotificationsResult(
       notifications:
           asList(res['notifications']).map(AppNotification.fromJson).toList(),
-      unread: (res['unread'] as num?)?.toInt() ?? 0,
+      unread: int.tryParse(res['unread']?.toString() ?? '') ?? 0,
     );
   }
 
@@ -165,7 +182,7 @@ class CloudinaryApi {
       signature: res['signature']?.toString() ?? '',
       cloudName: res['cloudName']?.toString() ?? '',
       apiKey: res['apiKey']?.toString() ?? '',
-      timestamp: (res['timestamp'] as num?)?.toInt() ?? 0,
+      timestamp: int.tryParse(res['timestamp']?.toString() ?? '') ?? 0,
     );
   }
 }

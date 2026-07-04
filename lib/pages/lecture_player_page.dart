@@ -8,8 +8,11 @@ import '../config.dart';
 import '../models/models.dart';
 import '../services/courses_api.dart';
 import '../theme/app_theme.dart';
+import '../theme/responsive.dart';
 import '../widgets/app_button.dart';
+import '../widgets/aurora_background.dart';
 import '../widgets/badge.dart';
+import '../widgets/glass_card.dart';
 import '../widgets/navbar.dart';
 import '../widgets/pdf_viewer.dart';
 import '../widgets/spinner.dart';
@@ -88,13 +91,16 @@ class _LecturePlayerPageState extends State<LecturePlayerPage> {
       await controller.initialize();
       if (!mounted) return;
       _videoController = controller;
+      final ratio = controller.value.aspectRatio;
+      // Use native video aspect ratio (portrait for mobile recordings, landscape for desktop)
+      final effectiveRatio = (ratio.isNaN || ratio.isInfinite || ratio <= 0) ? 9 / 16 : ratio;
       _chewieController = ChewieController(
         videoPlayerController: controller,
         autoPlay: false,
         looping: false,
-        aspectRatio: controller.value.aspectRatio == 0
-            ? 16 / 9
-            : controller.value.aspectRatio,
+        aspectRatio: effectiveRatio,
+        allowFullScreen: true,
+        allowPlaybackSpeedChanging: true,
         materialProgressColors: ChewieProgressColors(
           playedColor: AppColors.brand500,
           handleColor: AppColors.brand600,
@@ -126,33 +132,47 @@ class _LecturePlayerPageState extends State<LecturePlayerPage> {
   @override
   Widget build(BuildContext context) {
     return AppScaffold(
-      body: _loading
-          ? const Center(child: Spinner(size: 32))
-          : !_allowed
-              ? _LockedView(
-                  onBrowse: () {
-                    if (Navigator.canPop(context)) {
-                      context.pop();
-                    } else if (_lecture?.courseId.isNotEmpty == true) {
-                      context.go('/courses/${_lecture!.courseId}');
-                    } else {
-                      context.go('/catalog');
-                    }
-                  },
-                )
-              : _buildPlayer(),
+      body: AuroraBackground(
+        child: _loading
+            ? const Center(child: Spinner(size: 32))
+            : !_allowed
+                ? _LockedView(
+                    onBrowse: () {
+                      if (Navigator.canPop(context)) {
+                        context.pop();
+                      } else if (_lecture?.courseId.isNotEmpty == true) {
+                        context.go('/courses/${_lecture!.courseId}');
+                      } else {
+                        context.go('/catalog');
+                      }
+                    },
+                  )
+                : _buildPlayer(),
+      ),
     );
   }
 
   Widget _buildPlayer() {
     final lecture = _lecture!;
-    return LayoutBuilder(builder: (context, constraints) {
-      final wide = constraints.maxWidth > 900;
+    final isDoc = lecture.type == LectureType.document;
+
+    return ResponsiveBuilder(builder: (context, size, constraints) {
+      // Determine whether to show side-by-side layout
+      final showSide = size == ScreenSize.desktop ||
+          size == ScreenSize.ultrawide;
+      final sidebarW = size == ScreenSize.ultrawide ? 360.0 : 300.0;
+
       final player = _PlayerArea(
         lecture: lecture,
         chewie: _chewieController,
         pdfUrlBuilder: _pdfProxyUrl,
       );
+
+      // Document: no sidebar needed
+      if (isDoc) {
+        return SingleChildScrollView(child: player);
+      }
+
       final playlist = _course == null
           ? const SizedBox.shrink()
           : _Playlist(
@@ -160,13 +180,14 @@ class _LecturePlayerPageState extends State<LecturePlayerPage> {
               currentId: lecture.id,
               onSelect: (id) => context.pushReplacement('/lectures/$id'),
             );
-      if (wide) {
+
+      if (showSide) {
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(child: SingleChildScrollView(child: player)),
             SizedBox(
-              width: 320,
+              width: sidebarW,
               child: SingleChildScrollView(child: playlist),
             ),
           ],
@@ -198,9 +219,50 @@ class _PlayerArea extends StatelessWidget {
       final url = lecture.documentUrl!;
       final lower = url.toLowerCase();
       if (lower.endsWith('.pdf')) {
-        media = AspectRatio(
-          aspectRatio: 3 / 4,
-          child: PdfViewer(url: pdfUrlBuilder(url)),
+        final pdfUrl = pdfUrlBuilder(url);
+        media = SizedBox(
+          height: 520,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(color: AppColors.line),
+                    borderRadius: BorderRadius.circular(AppRadius.lg),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(AppRadius.lg),
+                    child: PdfViewer(url: pdfUrl),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 12,
+                right: 12,
+                child: Material(
+                  elevation: 4,
+                  shadowColor: Colors.black38,
+                  borderRadius: BorderRadius.circular(30),
+                  color: AppColors.brand600,
+                  child: IconButton(
+                    icon: const Icon(Icons.fullscreen_rounded, color: Colors.white, size: 24),
+                    tooltip: 'Open Fullscreen',
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => _FullscreenPdfPage(
+                            title: lecture.title,
+                            pdfUrl: pdfUrl,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
         );
       } else if (lower.endsWith('.doc') ||
           lower.endsWith('.docx') ||
@@ -226,9 +288,14 @@ class _PlayerArea extends StatelessWidget {
         );
       }
     } else if (chewie != null) {
-      media = AspectRatio(
-        aspectRatio: chewie!.aspectRatio ?? 16 / 9,
-        child: Chewie(controller: chewie!),
+      // Let the video fill its natural aspect ratio; works for portrait (9:16) and landscape (16:9)
+      final ratio = chewie!.aspectRatio ?? 9 / 16;
+      media = ClipRRect(
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        child: AspectRatio(
+          aspectRatio: ratio,
+          child: Chewie(controller: chewie!),
+        ),
       );
     } else {
       media = Container(
@@ -245,14 +312,11 @@ class _PlayerArea extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(AppRadius.lg),
-            child: media,
-          ),
+          media,
           const SizedBox(height: 16),
           Row(
             children: [
-              AppBadge(lectureTypeToString(lecture.type),
+              AppBadge(lectureTypeToUiString(lecture.type),
                   tone: BadgeTone.brand),
             ],
           ),
@@ -268,6 +332,38 @@ class _PlayerArea extends StatelessWidget {
                     color: AppColors.ink600, height: 1.5)),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _FullscreenPdfPage extends StatelessWidget {
+  final String title;
+  final String pdfUrl;
+  const _FullscreenPdfPage({required this.title, required this.pdfUrl});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.grey[900],
+        foregroundColor: Colors.white,
+        title: Text(
+          title,
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.close_rounded),
+            onPressed: () => Navigator.pop(context),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: PdfViewer(url: pdfUrl),
       ),
     );
   }

@@ -6,15 +6,20 @@ import 'package:provider/provider.dart';
 import '../models/models.dart';
 import '../services/auth_provider.dart';
 import '../services/courses_api.dart';
+import '../services/payments_api.dart';
 import '../theme/app_theme.dart';
+import '../theme/responsive.dart';
 import '../widgets/app_button.dart';
+import '../widgets/aurora_background.dart';
 import '../widgets/avatar.dart';
 import '../widgets/badge.dart';
+import '../widgets/glass_card.dart';
+import '../widgets/shared_widgets.dart' hide AppBadge, BadgeTone;
 import '../widgets/navbar.dart';
 import '../widgets/spinner.dart';
 import '../widgets/toast.dart';
 
-/// Course detail + enrollment + curriculum. Ported from pages/CourseDetailPage.tsx.
+/// Course detail + enrollment + curriculum.
 class CourseDetailPage extends StatefulWidget {
   final String courseId;
   const CourseDetailPage({super.key, required this.courseId});
@@ -28,6 +33,8 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
   bool _enrolled = false;
   bool _enrolling = false;
   Course? _course;
+  /// Synthetic enrollment built from CourseDetail to compute expiry.
+  Enrollment? _enrollment;
 
   @override
   void initState() {
@@ -40,9 +47,23 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
     try {
       final detail = await CoursesApi.get(widget.courseId);
       if (!mounted) return;
+      // Build a synthetic Enrollment for expiry computation.
+      Enrollment? enrollment;
+      if (detail.isEnrolled) {
+        enrollment = Enrollment(
+          id: '',
+          courseId: detail.course.id,
+          progressPct: 0,
+          purchasedAt: detail.purchasedAt,
+          course: detail.course,
+          expiresAt: detail.expiresAt,
+          status: detail.enrollmentStatus ?? 'active',
+        );
+      }
       setState(() {
         _course = detail.course;
         _enrolled = detail.isEnrolled;
+        _enrollment = enrollment;
         _loading = false;
       });
     } catch (_) {
@@ -56,13 +77,16 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
       context.go('/login?from=${Uri.encodeComponent('/courses/${widget.courseId}')}');
       return;
     }
+    if (_course == null) return;
+
+    if (_course!.priceCents > 0) {
+      context.push('/pay/${widget.courseId}');
+      return;
+    }
+
     setState(() => _enrolling = true);
     try {
-      final checkout = await EnrollmentsApi.checkout(widget.courseId);
-      final paymentId = checkout['paymentId']?.toString();
-      if (paymentId != null && paymentId.isNotEmpty) {
-        await EnrollmentsApi.confirm(paymentId);
-      }
+      await PaymentsApi.createOrder(widget.courseId, 'purchase');
       if (!mounted) return;
       toast.success('You are enrolled!');
       setState(() => _enrolled = true);
@@ -75,16 +99,52 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
   }
 
   void _openLecture(Lecture l) {
-    final canOpen = _enrolled || l.isFreePreview;
-    if (!canOpen) {
+    // Always allow free-preview lectures.
+    if (l.isFreePreview) {
+      if (l.type == LectureType.live || l.type == LectureType.stream) {
+        context.push('/live/${l.id}');
+      } else {
+        context.push('/lectures/${l.id}');
+      }
+      return;
+    }
+    // Not enrolled?
+    if (!_enrolled) {
       toast.info('Enroll to unlock this lecture');
       return;
     }
-    if (l.type == LectureType.live) {
+    // Enrolled but subscription expired?
+    if (_enrollment != null && _enrollment!.isExpired) {
+      toast.info('Your subscription has expired. Please renew to access this lecture.');
+      context.push('/pay/${_course!.id}');
+      return;
+    }
+    if (l.type == LectureType.live || l.type == LectureType.stream) {
       context.push('/live/${l.id}');
     } else {
       context.push('/lectures/${l.id}');
     }
+  }
+
+  void _openCategory({
+    required String title,
+    required IconData icon,
+    required Color iconBg,
+    required List<Lecture> list,
+  }) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => _LectureListPage(
+          title: title,
+          icon: icon,
+          iconBg: iconBg,
+          lectures: list,
+          enrolled: _enrolled,
+          onOpen: _openLecture,
+        ),
+      ),
+    );
   }
 
   @override
@@ -98,11 +158,142 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
       );
     }
     final c = _course!;
-    final lectures = [...c.lectures]
-      ..sort((a, b) => a.orderIndex.compareTo(b.orderIndex));
+
+    // Group lectures by type
+    final interactive = c.lectures.where((l) => l.type == LectureType.live).toList();
+    final streams = c.lectures.where((l) => l.type == LectureType.stream).toList();
+    final recorded = c.lectures.where((l) => l.type == LectureType.recorded).toList();
+    final documents = c.lectures.where((l) => l.type == LectureType.document).toList();
+
+    // Sort: live first, then newest first
+    int sortNewestFirst(Lecture a, Lecture b) {
+      final aLive = a.status == LectureStatus.live;
+      final bLive = b.status == LectureStatus.live;
+      if (aLive && !bLive) return -1;
+      if (!aLive && bLive) return 1;
+      final aTime = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      final bTime = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      return bTime.compareTo(aTime);
+    }
+
+    interactive.sort(sortNewestFirst);
+    streams.sort(sortNewestFirst);
+    recorded.sort(sortNewestFirst);
+    documents.sort(sortNewestFirst);
+
+    Widget buildNavCard({
+      required String title,
+      required IconData icon,
+      required Color iconBg,
+      required List<Lecture> list,
+    }) {
+      if (list.isEmpty) return const SizedBox.shrink();
+      return Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () => _openCategory(
+            title: title,
+            icon: icon,
+            iconBg: iconBg,
+            list: list,
+          ),
+          borderRadius: BorderRadius.circular(AppRadius.lg),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(AppRadius.lg),
+              border: Border.all(color: AppColors.line),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.04),
+                  blurRadius: 8,
+                  offset: const Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 56,
+                  height: 56,
+                  decoration: BoxDecoration(
+                    color: iconBg,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(icon, color: Colors.white, size: 28),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${list.length}',
+                        style: const TextStyle(
+                          fontSize: 28,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.ink700,
+                          height: 1.1,
+                        ),
+                      ),
+                      Text(
+                        title,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          color: AppColors.ink400,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Icon(
+                  Icons.arrow_forward_ios_rounded,
+                  color: AppColors.ink300,
+                  size: 18,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final allCards = <Widget>[
+      if (interactive.isNotEmpty)
+        buildNavCard(
+          title: 'Interactive Sessions',
+          icon: Icons.sensors_rounded,
+          iconBg: const Color(0xFF6366F1),
+          list: interactive,
+        ),
+      if (streams.isNotEmpty)
+        buildNavCard(
+          title: 'Live Streams',
+          icon: Icons.podcasts_rounded,
+          iconBg: const Color(0xFFEC4899),
+          list: streams,
+        ),
+      if (recorded.isNotEmpty)
+        buildNavCard(
+          title: 'Recorded Videos',
+          icon: Icons.play_circle_fill_rounded,
+          iconBg: const Color(0xFF7C3AED),
+          list: recorded,
+        ),
+      if (documents.isNotEmpty)
+        buildNavCard(
+          title: 'Documents / Notes',
+          icon: Icons.description_rounded,
+          iconBg: const Color(0xFF0891B2),
+          list: documents,
+        ),
+    ];
 
     return AppScaffold(
-      body: SingleChildScrollView(
+      body: AuroraBackground(
+        child: SingleChildScrollView(
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 1000),
@@ -114,61 +305,130 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
                   enrolled: _enrolled,
                   enrolling: _enrolling,
                   onEnroll: _enroll,
+                  enrollment: _enrollment,
                 ),
                 Padding(
-                  padding: const EdgeInsets.all(20),
+                  padding: responsivePadding(context),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (c.description != null &&
-                          c.description!.isNotEmpty) ...[
-                        const Text('About this course',
-                            style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w700)),
-                        const SizedBox(height: 8),
-                        Text(c.description!,
-                            style: const TextStyle(
-                                color: AppColors.ink600, height: 1.6)),
-                        const SizedBox(height: 24),
-                      ],
-                      Row(
-                        children: [
-                          const Text('Curriculum',
-                              style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w700)),
-                          const SizedBox(width: 8),
-                          Text('${lectures.length} lectures',
-                              style: const TextStyle(
-                                  color: AppColors.ink400)),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Container(
-                        decoration: BoxDecoration(
-                          color: AppColors.surface,
-                          borderRadius:
-                              BorderRadius.circular(AppRadius.lg),
-                          border: Border.all(color: AppColors.line),
-                        ),
-                        child: Column(
-                          children: [
-                            for (var i = 0; i < lectures.length; i++) ...[
-                              if (i > 0)
-                                const Divider(
-                                    height: 1, color: AppColors.line),
-                              _LectureRow(
-                                index: i + 1,
-                                lecture: lectures[i],
-                                locked: !(_enrolled ||
-                                    lectures[i].isFreePreview),
-                                onTap: () => _openLecture(lectures[i]),
+                      // ── Expiry banner (enrolled + expired or about to expire) ──
+                      if (_enrollment != null && _enrollment!.needsRenewal) ...[
+                        Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.only(bottom: 20),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                          decoration: BoxDecoration(
+                            color: _enrollment!.isExpired
+                                ? const Color(0xFFDC2626).withOpacity(0.10)
+                                : const Color(0xFFD97706).withOpacity(0.10),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: _enrollment!.isExpired
+                                  ? const Color(0xFFDC2626).withOpacity(0.4)
+                                  : const Color(0xFFD97706).withOpacity(0.4),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                _enrollment!.isExpired
+                                    ? Icons.lock_rounded
+                                    : Icons.hourglass_bottom_rounded,
+                                color: _enrollment!.isExpired
+                                    ? const Color(0xFFDC2626)
+                                    : const Color(0xFFD97706),
+                                size: 20,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  _enrollment!.isExpired
+                                      ? 'Your access has expired. Renew your subscription to continue learning.'
+                                      : '${_enrollment!.expiryLabel} — Renew soon to avoid losing access.',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: _enrollment!.isExpired
+                                        ? const Color(0xFFDC2626)
+                                        : const Color(0xFFD97706),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              GestureDetector(
+                                onTap: () => context.push('/pay/${c.id}'),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    gradient: _enrollment!.isExpired
+                                        ? const LinearGradient(colors: [Color(0xFFEF4444), Color(0xFFDC2626)])
+                                        : kBrandGradient,
+                                    borderRadius: BorderRadius.circular(20),
+                                  ),
+                                  child: Text(
+                                    _enrollment!.isExpired ? 'Renew Now' : 'Renew',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
                               ),
                             ],
-                          ],
+                          ),
                         ),
-                      ),
+                      ],
+
+                      if (c.description != null && c.description!.isNotEmpty) ...[
+                        const Text('About this course',
+                            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 8),
+                        Text(c.description!,
+                            style: const TextStyle(color: AppColors.ink600, height: 1.6)),
+                        const SizedBox(height: 24),
+                      ],
+                      const Text('Curriculum',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 4),
+                      Text('${c.lectures.length} lectures total',
+                          style: const TextStyle(color: AppColors.ink400)),
+                      const SizedBox(height: 16),
+                      LayoutBuilder(builder: (ctx, bc) {
+                        final wide = bc.maxWidth > 500;
+                        if (wide && allCards.length >= 2) {
+                          // 2-column grid
+                          return Column(
+                            children: [
+                              for (var i = 0; i < allCards.length; i += 2) ...[
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(child: allCards[i]),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: i + 1 < allCards.length
+                                          ? allCards[i + 1]
+                                          : const SizedBox.shrink(),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                              ],
+                            ],
+                          );
+                        }
+                        // Single column
+                        return Column(
+                          children: [
+                            for (final card in allCards) ...[
+                              card,
+                              const SizedBox(height: 12),
+                            ],
+                          ],
+                        );
+                      }),
                     ],
                   ),
                 ),
@@ -177,20 +437,228 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
           ),
         ),
       ),
+    ),
     );
   }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Full-page list for a specific lecture category
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _LectureListPage extends StatelessWidget {
+  final String title;
+  final IconData icon;
+  final Color iconBg;
+  final List<Lecture> lectures;
+  final bool enrolled;
+  final void Function(Lecture) onOpen;
+
+  const _LectureListPage({
+    required this.title,
+    required this.icon,
+    required this.iconBg,
+    required this.lectures,
+    required this.enrolled,
+    required this.onOpen,
+  });
+
+  String _formatDate(DateTime dt) {
+    final local = dt.toLocal();
+    final h = local.hour.toString().padLeft(2, '0');
+    final m = local.minute.toString().padLeft(2, '0');
+    return '${local.day}/${local.month} at $h:$m';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: AppColors.canvas,
+      appBar: AppBar(
+        backgroundColor: AppColors.surface,
+        foregroundColor: AppColors.ink700,
+        elevation: 0,
+        surfaceTintColor: Colors.transparent,
+        centerTitle: false,
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
+          onPressed: () => Navigator.pop(context),
+        ),
+        title: Row(
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: iconBg,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(icon, color: Colors.white, size: 20),
+            ),
+            const SizedBox(width: 10),
+            Text(title,
+                style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.ink700)),
+          ],
+        ),
+      ),
+      body: SafeArea(
+        child: lectures.isEmpty
+            ? const Center(
+                child: Text('No items in this section.',
+                    style: TextStyle(color: AppColors.ink400)))
+            : ListView.separated(
+                padding: const EdgeInsets.all(16),
+                itemCount: lectures.length,
+                separatorBuilder: (_, __) => const SizedBox(height: 8),
+                itemBuilder: (_, i) {
+                  final l = lectures[i];
+                  final locked = !(enrolled || l.isFreePreview);
+                  return Material(
+                    color: AppColors.surface,
+                    borderRadius: BorderRadius.circular(AppRadius.lg),
+                    child: InkWell(
+                      onTap: () {
+                        if (locked) {
+                          toast.info('Enroll to unlock this lecture');
+                          return;
+                        }
+                        onOpen(l);
+                      },
+                      borderRadius: BorderRadius.circular(AppRadius.lg),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(AppRadius.lg),
+                          border: Border.all(color: AppColors.line),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 14),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 42,
+                              height: 42,
+                              decoration: BoxDecoration(
+                                color: iconBg.withOpacity(0.12),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Icon(icon, color: iconBg, size: 22),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    l.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 14.5,
+                                      color: locked
+                                          ? AppColors.ink300
+                                          : AppColors.ink700,
+                                    ),
+                                  ),
+                                  if (l.createdAt != null) ...[
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      _formatDate(l.createdAt!),
+                                      style: const TextStyle(
+                                          fontSize: 12,
+                                          color: AppColors.ink400),
+                                    ),
+                                  ],
+                                  if ((l.type == LectureType.live ||
+                                          l.type == LectureType.stream) &&
+                                      l.scheduledAt != null) ...[
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      l.status == LectureStatus.ended
+                                          ? 'Ended'
+                                          : 'Scheduled: ${_formatDate(l.scheduledAt!)}',
+                                      style: const TextStyle(
+                                          fontSize: 12,
+                                          color: AppColors.ink400),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            if (l.status == LectureStatus.live)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: Colors.red,
+                                  borderRadius: BorderRadius.circular(99),
+                                ),
+                                child: const Text('LIVE',
+                                    style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0.5)),
+                              )
+                            else if (l.status == LectureStatus.ended &&
+                                (l.type == LectureType.live ||
+                                    l.type == LectureType.stream))
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: AppColors.ink200,
+                                  borderRadius: BorderRadius.circular(99),
+                                ),
+                                child: const Text('ENDED',
+                                    style: TextStyle(
+                                        color: AppColors.ink500,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0.5)),
+                              )
+                            else
+                              Icon(
+                                locked
+                                    ? Icons.lock_outline_rounded
+                                    : Icons.chevron_right_rounded,
+                                color: locked
+                                    ? AppColors.ink300
+                                    : AppColors.ink400,
+                                size: 22,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+      ),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Hero banner at the top of the course detail page
+// ─────────────────────────────────────────────────────────────────────────────
 
 class _Hero extends StatelessWidget {
   final Course course;
   final bool enrolled;
   final bool enrolling;
   final VoidCallback onEnroll;
+  final Enrollment? enrollment;
   const _Hero({
     required this.course,
     required this.enrolled,
     required this.enrolling,
     required this.onEnroll,
+    this.enrollment,
   });
 
   @override
@@ -199,7 +667,7 @@ class _Hero extends StatelessWidget {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(24),
-      decoration: const BoxDecoration(gradient: kBrandGradient),
+      decoration: BoxDecoration(gradient: kBrandGradient),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 960),
@@ -217,17 +685,19 @@ class _Hero extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 12),
-                Text(c.title,
-                    style: const TextStyle(
+                Text(
+                    c.title,
+                    style: TextStyle(
                         color: Colors.white,
-                        fontSize: 30,
+                        fontSize: responsive(context,
+                            mobile: 22.0, tablet: 26.0, desktop: 30.0),
                         fontWeight: FontWeight.w900,
                         height: 1.15)),
                 if (c.subtitle != null && c.subtitle!.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text(c.subtitle!,
-                      style: const TextStyle(
-                          color: Colors.white70, fontSize: 16)),
+                      style:
+                          const TextStyle(color: Colors.white70, fontSize: 16)),
                 ],
                 const SizedBox(height: 16),
                 Row(
@@ -239,19 +709,68 @@ class _Hero extends StatelessWidget {
                     const SizedBox(width: 8),
                     Text(c.teacher?.name ?? 'Instructor',
                         style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600)),
+                            color: Colors.white, fontWeight: FontWeight.w600)),
                   ],
                 ),
                 const SizedBox(height: 20),
-                Row(
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Text(
-                      formatPrice(c.priceCents),
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 26,
-                          fontWeight: FontWeight.w800),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          formatPrice(c.priceCents),
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 24,
+                              fontWeight: FontWeight.w800),
+                        ),
+                        if (!enrolled) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Validity: ${c.validityLabel}',
+                            style: const TextStyle(color: Colors.white70, fontSize: 12),
+                          ),
+                          if (c.renewalPrice != null && c.renewalPrice! > 0) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              'Renewal Price: ${formatPrice(c.renewalPrice!)}',
+                              style: const TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                          ],
+                        ] else ...[
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              Text(
+                                enrollment?.expiresAt != null
+                                    ? 'Access active till ${enrollment!.expiresAt!.toLocal().day}/${enrollment!.expiresAt!.toLocal().month}/${enrollment!.expiresAt!.toLocal().year}'
+                                    : 'Lifetime access',
+                                style: const TextStyle(color: Colors.white70, fontSize: 12),
+                              ),
+                              if (enrollment?.expiresAt != null) ...[
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: enrollment!.isExpired
+                                        ? Colors.redAccent
+                                        : const Color(0xFF6366F1),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    enrollment!.isExpired ? 'Expired' : '${enrollment!.daysRemaining}d left',
+                                    style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ]
+                      ],
                     ),
                     const SizedBox(width: 16),
                     if (enrolled)
@@ -282,14 +801,17 @@ class _Hero extends StatelessWidget {
                 ),
               ],
             );
-            final thumb = ClipRRect(
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-              child: AspectRatio(
-                aspectRatio: 16 / 9,
-                child: c.thumbnailUrl != null && c.thumbnailUrl!.isNotEmpty
-                    ? CachedNetworkImage(
-                        imageUrl: c.thumbnailUrl!, fit: BoxFit.cover)
-                    : Container(color: Colors.white24),
+            final thumb = Hero(
+              tag: 'course_thumb_${c.id}',
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(AppRadius.lg),
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: c.thumbnailUrl != null && c.thumbnailUrl!.isNotEmpty
+                      ? CachedNetworkImage(
+                          imageUrl: c.thumbnailUrl!, fit: BoxFit.cover)
+                      : const CourseThumbPlaceholder(),
+                ),
               ),
             );
             if (wide) {
@@ -307,83 +829,6 @@ class _Hero extends StatelessWidget {
               children: [thumb, const SizedBox(height: 20), info],
             );
           }),
-        ),
-      ),
-    );
-  }
-}
-
-class _LectureRow extends StatelessWidget {
-  final int index;
-  final Lecture lecture;
-  final bool locked;
-  final VoidCallback onTap;
-  const _LectureRow({
-    required this.index,
-    required this.lecture,
-    required this.locked,
-    required this.onTap,
-  });
-
-  String _durationLabel() {
-    final s = lecture.durationSec;
-    if (s == null || s == 0) return '';
-    final m = (s / 60).floor();
-    final sec = s % 60;
-    return '$m:${sec.toString().padLeft(2, '0')}';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    IconData typeIcon;
-    switch (lecture.type) {
-      case LectureType.document:
-        typeIcon = Icons.description_outlined;
-        break;
-      case LectureType.live:
-        typeIcon = Icons.sensors_rounded;
-        break;
-      default:
-        typeIcon = Icons.play_circle_outline;
-    }
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        child: Row(
-          children: [
-            Text('$index',
-                style: const TextStyle(
-                    color: AppColors.ink400,
-                    fontWeight: FontWeight.w600)),
-            const SizedBox(width: 14),
-            Icon(typeIcon, size: 18, color: AppColors.ink500),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(lecture.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w600, fontSize: 14.5)),
-                  if (_durationLabel().isNotEmpty)
-                    Text(_durationLabel(),
-                        style: const TextStyle(
-                            fontSize: 12, color: AppColors.ink400)),
-                ],
-              ),
-            ),
-            if (lecture.isFreePreview)
-              const Padding(
-                padding: EdgeInsets.only(right: 8),
-                child: AppBadge('Preview', tone: BadgeTone.success),
-              ),
-            Icon(locked ? Icons.lock_outline : Icons.chevron_right,
-                size: 18,
-                color: locked ? AppColors.ink300 : AppColors.ink400),
-          ],
         ),
       ),
     );

@@ -14,12 +14,17 @@
 // ============================================================
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:go_router/go_router.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
+import 'package:saver_gallery/saver_gallery.dart';
 
 import '../models/models.dart';
 import '../services/auth_provider.dart';
@@ -29,6 +34,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_button.dart';
 import '../widgets/spinner.dart';
 import '../widgets/toast.dart';
+import '../widgets/avatar.dart';
 
 enum _Status { connecting, prompt, waiting, prep, live, denied, ended }
 
@@ -36,7 +42,31 @@ const Map<String, dynamic> _rtcConfig = {
   'iceServers': [
     {'urls': 'stun:stun.l.google.com:19302'},
     {'urls': 'stun:stun1.l.google.com:19302'},
+    // TURN relay — required when devices are on different networks
+    // (4G vs WiFi, different carriers, etc). Without TURN the ICE
+    // connection fails and neither audio nor video can flow.
+    {
+      'urls': 'turn:openrelay.metered.ca:80',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turn:openrelay.metered.ca:443',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turn:openrelay.metered.ca:443?transport=tcp',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turns:openrelay.metered.ca:443',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
   ],
+  'sdpSemantics': 'unified-plan',
 };
 
 class _ChatMsg {
@@ -100,11 +130,7 @@ class _RemotePeer {
     required this.displayName,
     required this.isHost,
     required this.renderer,
-    this.micOn,
-    this.camOn,
-    this.handRaised = false,
-    this.isScreenSharing,
-  });
+  }) : handRaised = false;
 }
 
 class _FloatReaction {
@@ -121,7 +147,8 @@ class LiveClassRoom extends StatefulWidget {
   State<LiveClassRoom> createState() => _LiveClassRoomState();
 }
 
-class _LiveClassRoomState extends State<LiveClassRoom> {
+class _LiveClassRoomState extends State<LiveClassRoom>
+    with WidgetsBindingObserver {
   final dynamic socket = getSocket();
 
   _Status _status = _Status.connecting;
@@ -144,12 +171,15 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   final List<_RemotePeer> _peers = [];
   final List<_ChatMsg> _messages = [];
   final List<_FloatReaction> _reactions = [];
+  final Map<String, List<RTCIceCandidate>> _queuedCandidates = {};
+  final Set<String> _remoteDescsSet = {};
 
   // local media
   final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer _screenRenderer = RTCVideoRenderer();
   MediaStream? _localStream;
   MediaStream? _screenStream;
+  MediaStream? _tempRecordStream;
 
   // controls
   bool _micOn = true;
@@ -159,29 +189,89 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   bool _micLocked = false;
   bool _camLocked = false;
   bool _isScreenSharing = false;
+  bool _camWasOnBeforeScreenShare = false; // remembers cam state before sharing
   bool _isRecording = false;
   bool _reactionsDisabled = false;
   int _interactiveLimit = 50;
   int _streamLimit = 1000;
 
+  // recording
+  MediaRecorder? _mediaRecorder;
+  String? _recordingFilePath;
+
   // ui panels
   bool _showChat = false;
+  bool _showPollPanel = false;
+  bool _activeQuizLaunched = false;
+  String _activeQuestion = "What is the correct result of: 2 + 2 * 2 ?";
+  final List<String> _quizOptions = ["4", "6", "8", "10"];
+  int? _selectedStudentAnswer;
+  final List<int> _quizVotes = [3, 15, 2, 1];
+  bool _studentSubmitted = false;
   String? _pinnedUser;
   String _chatRecipient = 'everyone';
+  double _chatHeight = 260.0; // resizable chat panel height (stream mode)
   final TextEditingController _chatInput = TextEditingController();
   final ScrollController _chatScroll = ScrollController();
 
   int _lastReactionMs = 0;
   bool _signalingReady = false;
   bool _disposed = false;
+  Timer? _controlsTimer;
+  bool _controlsVisible = true;
+
+  void _resetControlsTimer() {
+    if (_disposed) return;
+    if (!_controlsVisible) {
+      _safeSetState(() => _controlsVisible = true);
+    }
+    _controlsTimer?.cancel();
+    _controlsTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && !_disposed) {
+        _safeSetState(() => _controlsVisible = false);
+      }
+    });
+  }
 
   User? get _user => context.read<AuthProvider>().user;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _screenShareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'leaveMeeting') {
+        _leave();
+      }
+    });
     _init();
+    _resetControlsTimer();
   }
+
+  /// Keep the meeting alive when the app goes to background (e.g. while the
+  /// system screen-share picker is open, or when the user briefly switches apps).
+  /// On Android 9 the socket can briefly drop; on resume we reconnect and
+  /// re-join the room so the user is NEVER removed from the meeting.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed) return;
+    if (state == AppLifecycleState.resumed && _status == _Status.live) {
+      // Re-join the room if the socket reconnected while we were in background.
+      // The server will send join-approved again, which clears old peers and
+      // rebuilds peer connections — this is safe and idempotent.
+      if (!socket.connected) {
+        socket.connect();
+      }
+      // Always emit join-room on resume so the server knows we're back.
+      // The server deduplicates this if the user is already in the room.
+      Future.delayed(const Duration(milliseconds: 500), () {
+        if (!_disposed && _status == _Status.live && socket.connected) {
+          socket.emit('join-room', {'roomName': _roomName});
+        }
+      });
+    }
+  }
+
 
   Future<void> _init() async {
     await _localRenderer.initialize();
@@ -191,7 +281,10 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _screenShareChannel.setMethodCallHandler(null);
     _disposed = true;
+    _controlsTimer?.cancel();
     _countdownTimer?.cancel();
     _autoJoinTimer?.cancel();
     _cleanup();
@@ -236,7 +329,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       _scheduledMs = lec.scheduledAt!.millisecondsSinceEpoch;
       _waitTime = _scheduledMs;
     }
-    if (_lectureType == LectureType.stream) _showChat = true;
+    if (_lectureType == LectureType.stream) _showChat = false;
 
     final now = DateTime.now().millisecondsSinceEpoch;
     final isOver = lec.status == LectureStatus.ended ||
@@ -247,6 +340,8 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     } else if (_isHost) {
       if (lec.status == LectureStatus.live) {
         _confirmJoin('live');
+      } else if (_scheduledMs > now) {
+        _confirmJoin('waiting_host');
       } else {
         _confirmJoin('waiting');
       }
@@ -260,7 +355,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   }
 
   Future<void> _confirmJoin(String promptType) async {
-    if (promptType == 'waiting') {
+    if (promptType == 'waiting' || promptType == 'waiting_host') {
       socket.emit('join-waiting-room', {'roomName': _roomName});
       socket.on('waiting-room-update', (data) {
         final users = (_asMap(data)['users'] as List? ?? []);
@@ -275,7 +370,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
         });
       });
 
-      if (_isHost) {
+      if (_isHost && promptType != 'waiting_host') {
         _safeSetState(() => _status = _Status.prep);
         _startCountdown();
         try {
@@ -304,6 +399,13 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
             () => _leaveWaitingAndConnect(),
           );
           socket.on('class-started', (_) => _leaveWaitingAndConnect());
+          socket.on('class-ended', (_) {
+            socket.emit('leave-waiting-room', {'roomName': _roomName});
+            socket.off('waiting-room-update');
+            socket.off('class-started');
+            socket.off('class-ended');
+            _safeSetState(() => _status = _Status.ended);
+          });
         } else {
           socket.on('user-admitted', (_) => _leaveWaitingAndConnect());
           socket.on('user-rejected', (_) {
@@ -311,10 +413,19 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
             socket.off('waiting-room-update');
             socket.off('user-admitted');
             socket.off('user-rejected');
+            socket.off('class-ended');
             _safeSetState(() {
               _status = _Status.denied;
               _deniedReason = 'The host declined your request to join.';
             });
+          });
+          socket.on('class-ended', (_) {
+            socket.emit('leave-waiting-room', {'roomName': _roomName});
+            socket.off('waiting-room-update');
+            socket.off('user-admitted');
+            socket.off('user-rejected');
+            socket.off('class-ended');
+            _safeSetState(() => _status = _Status.ended);
           });
         }
       }
@@ -352,6 +463,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     socket.off('class-started');
     socket.off('user-admitted');
     socket.off('user-rejected');
+    socket.off('class-ended');
     _safeSetState(() => _status = _Status.connecting);
     _connectMediaAndSocket();
   }
@@ -384,8 +496,30 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     if (_signalingReady) return;
     _signalingReady = true;
 
+    socket.on('connect', (_) {
+      if (_status == _Status.live && !_disposed) {
+        socket.emit('join-room', {'roomName': _roomName});
+        toast.info('Reconnecting to classroom...');
+      }
+    });
+
     socket.on('join-approved', (data) {
       final m = _asMap(data);
+      if (_status == _Status.live) {
+        _clearAllPeers();
+      }
+      if (Platform.isAndroid) {
+        Permission.notification.request().then((_) {
+          _screenShareChannel.invokeMethod('startMeetingService').catchError((_) {});
+        }).catchError((_) {});
+      }
+      // Always broadcast our media state to the room upon joining
+      socket.emit('media-state', {
+        'roomName': _roomName,
+        'micOn': _micOn,
+        'camOn': _camOn,
+        'isScreenSharing': _isScreenSharing,
+      });
       _safeSetState(() {
         _status = _Status.live;
         if (m['interactiveLimit'] != null) {
@@ -408,9 +542,23 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       });
     });
     socket.on('join-denied', (data) {
+      _cleanup();
       _safeSetState(() {
         _status = _Status.denied;
         _deniedReason = (_asMap(data)['reason'] ?? '').toString();
+      });
+    });
+
+    socket.on('waiting-room-update', (data) {
+      final users = (_asMap(data)['users'] as List? ?? []);
+      _safeSetState(() {
+        _waitingUsers = users
+            .map((u) => _WaitingUser(
+                  (_asMap(u)['socketId'] ?? '').toString(),
+                  (_asMap(u)['name'] ?? '').toString(),
+                  _asMap(u)['isHost'] == true,
+                ))
+            .toList();
       });
     });
 
@@ -440,7 +588,27 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       final dbUserId = (m['dbUserId'] ?? '').toString();
       final name = (m['displayName'] ?? 'Guest').toString();
       final remoteHost = m['isHost'] == true;
-      toast.success('$name joined');
+      final isSharing = m['isScreenSharing'] == true;
+
+      // Only show "joined" toast for genuinely new participants.
+      // Tab-switches and screen-share renegotiations re-trigger user-connected
+      // for the same person — suppress those by checking existing peers.
+      final alreadyKnown = _peers.any((p) => p.socketId == socketId);
+      if (!alreadyKnown) {
+        if (isSharing) {
+          toast.info('$name is screen sharing');
+        } else {
+          toast.success('$name joined');
+        }
+      }
+
+      // Send our current media state to the newly joined user so they are in sync
+      socket.emit('media-state', {
+        'roomName': _roomName,
+        'micOn': _micOn,
+        'camOn': _camOn,
+        'isScreenSharing': _isScreenSharing,
+      });
       final pc = await _createPeer(dbUserId, socketId, name, remoteHost);
       final offer = await pc.createOffer(
           {'offerToReceiveAudio': true, 'offerToReceiveVideo': true});
@@ -463,6 +631,16 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       await pc.setRemoteDescription(
           RTCSessionDescription(offer['sdp']?.toString(),
               offer['type']?.toString()));
+      _remoteDescsSet.add(sender);
+      // Process queued candidates now that remote description is set
+      final queued = _queuedCandidates.remove(sender);
+      if (queued != null) {
+        for (final candidate in queued) {
+          try {
+            await pc.addCandidate(candidate);
+          } catch (_) {}
+        }
+      }
       final answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       socket.emit('webrtc-answer', {
@@ -479,6 +657,16 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       if (pc != null) {
         await pc.setRemoteDescription(RTCSessionDescription(
             answer['sdp']?.toString(), answer['type']?.toString()));
+        _remoteDescsSet.add(sender);
+        // Process queued candidates now that remote description is set
+        final queued = _queuedCandidates.remove(sender);
+        if (queued != null) {
+          for (final candidate in queued) {
+            try {
+              await pc.addCandidate(candidate);
+            } catch (_) {}
+          }
+        }
       }
     });
 
@@ -486,23 +674,33 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       final m = _asMap(data);
       final sender = (m['sender'] ?? '').toString();
       final c = _asMap(m['candidate']);
-      final pc = _peerConns[sender];
-      if (pc != null && c['candidate'] != null) {
-        try {
-          await pc.addCandidate(RTCIceCandidate(
-            c['candidate']?.toString(),
-            c['sdpMid']?.toString(),
-            _asInt(c['sdpMLineIndex'], 0),
-          ));
-        } catch (_) {}
+      if (c['candidate'] != null) {
+        final candidate = RTCIceCandidate(
+          c['candidate']?.toString(),
+          c['sdpMid']?.toString(),
+          _asInt(c['sdpMLineIndex'], 0),
+        );
+        final pc = _peerConns[sender];
+        if (pc != null) {
+          if (_remoteDescsSet.contains(sender)) {
+            try {
+              await pc.addCandidate(candidate);
+            } catch (_) {}
+          } else {
+            _queuedCandidates.putIfAbsent(sender, () => []).add(candidate);
+          }
+        } else {
+          _queuedCandidates.putIfAbsent(sender, () => []).add(candidate);
+        }
       }
     });
 
-    socket.on('user-disconnected', (data) {
+    socket.on('user-disconnected', (data) async {
       final userId = (_asMap(data)['userId'] ?? '').toString();
       final idx = _peers.indexWhere((p) => p.id == userId);
       if (idx >= 0) toast.info('${_peers[idx].displayName} left');
-      _closePeer(userId);
+      await _closePeer(userId);
+      _checkAutoEnd();
     });
 
     socket.on('chat-history', (data) {
@@ -515,8 +713,19 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       _scrollChat();
     });
     socket.on('chat-message', (data) {
-      _safeSetState(() => _messages.add(_ChatMsg.fromMap(_asMap(data))));
+      final m = _asMap(data);
+      final msg = _ChatMsg.fromMap(m);
+      _safeSetState(() => _messages.add(msg));
       _scrollChat();
+
+      final isMySocket = socket.id != null && msg.targetUserId == socket.id;
+      if (!msg.isPrivate || isMySocket) {
+        final prefix = msg.isPrivate ? '[Private] ' : '';
+        toast.info(
+          '$prefix${msg.senderName}: ${msg.message}',
+          duration: const Duration(seconds: 1),
+        );
+      }
     });
     socket.on('chat-error', (data) {
       toast.error((_asMap(data)['message'] ?? 'Chat error').toString());
@@ -534,11 +743,38 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     socket.on('media-state', (data) {
       final m = _asMap(data);
       final userId = (m['userId'] ?? '').toString();
+      final wasSharing = _peers
+          .firstWhere((p) => p.id == userId,
+              orElse: () => _RemotePeer(
+                  id: '', socketId: '', displayName: '', isHost: false,
+                  renderer: RTCVideoRenderer()))
+          .isScreenSharing;
+      final nowSharing = m['isScreenSharing'] == true;
+
       _updatePeer(userId, (p) {
         p.micOn = m['micOn'] == true;
         p.camOn = m['camOn'] == true;
-        p.isScreenSharing = m['isScreenSharing'] == true;
+        p.isScreenSharing = nowSharing;
       });
+
+      // Announce screen share start/stop to the room
+      if (wasSharing != true && nowSharing) {
+        final peer = _peers.firstWhere((p) => p.id == userId,
+            orElse: () => _RemotePeer(
+                id: '', socketId: '', displayName: 'Someone', isHost: false,
+                renderer: RTCVideoRenderer()));
+        if (peer.id.isNotEmpty) {
+          toast.info('${peer.displayName} is screen sharing');
+        }
+      } else if (wasSharing == true && !nowSharing) {
+        final peer = _peers.firstWhere((p) => p.id == userId,
+            orElse: () => _RemotePeer(
+                id: '', socketId: '', displayName: 'Someone', isHost: false,
+                renderer: RTCVideoRenderer()));
+        if (peer.id.isNotEmpty) {
+          toast.info('${peer.displayName} stopped screen sharing');
+        }
+      }
     });
     socket.on('hand-raised', (data) {
       _updatePeer((_asMap(data)['userId'] ?? '').toString(),
@@ -554,6 +790,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     });
     socket.on('user-kicked', (data) {
       if ((_asMap(data)['dbUserId'] ?? '').toString() == _user?.id) {
+        _cleanup();
         _safeSetState(() {
           _status = _Status.denied;
           _deniedReason = 'You have been kicked from this session by the host.';
@@ -645,7 +882,9 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
             'isScreenSharing': _isScreenSharing,
           });
         } else if (type == 'record') {
-          _toggleRecording(true);
+          // _toggleRecording is async; fire-and-forget is safe here since this
+          // runs inside a synchronous socket event callback.
+          () async { await _toggleRecording(true); }();
         }
       } else {
         toast.error('Host denied your $label request.');
@@ -767,21 +1006,69 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   Future<void> _closePeer(String socketId) async {
     final pc = _peerConns.remove(socketId);
     await pc?.close();
+    _remoteDescsSet.remove(socketId);
     final idx = _peers.indexWhere((p) => p.socketId == socketId);
     if (idx >= 0) {
       final peer = _peers[idx];
       _safeSetState(() => _peers.removeAt(idx));
       try {
         peer.renderer.srcObject = null;
-        await peer.renderer.dispose();
+        // Safety delay to let the widget tree rebuild and detach the renderer first
+        Future.delayed(const Duration(milliseconds: 100), () {
+          peer.renderer.dispose().catchError((_) {});
+        });
       } catch (_) {}
     }
+  }
+
+  void _checkAutoEnd() {
+    if (!_isHost) {
+      final hasHost = _peers.any((p) => p.isHost);
+      if (!hasHost && _peers.isEmpty) {
+        socket.emit('end-class', {'roomName': _roomName});
+        LecturesApi.end(widget.lectureId).catchError((_) {});
+      }
+    }
+  }
+
+  void _clearAllPeers() {
+    // Copy to list first to avoid concurrent modification during iteration
+    final pcs = _peerConns.values.toList();
+    _peerConns.clear();
+    for (final pc in pcs) {
+      try { pc.close(); } catch (_) {}
+    }
+    _remoteDescsSet.clear();
+    final peersToClose = List<_RemotePeer>.from(_peers);
+    _peers.clear();
+    for (final p in peersToClose) {
+      try {
+        p.renderer.srcObject = null;
+        // Safety delay to prevent native WebRTC crashes
+        Future.delayed(const Duration(milliseconds: 100), () {
+          p.renderer.dispose().catchError((_) {});
+        });
+      } catch (_) {}
+    }
+    _queuedCandidates.clear();
+    _safeSetState(() {});
   }
 
   void _updatePeer(String socketId, void Function(_RemotePeer) fn) {
     final idx = _peers.indexWhere((p) => p.socketId == socketId);
     if (idx >= 0) {
-      _safeSetState(() => fn(_peers[idx]));
+      _safeSetState(() {
+        fn(_peers[idx]);
+        final peer = _peers[idx];
+        // Enforce the mic status directly on the remote peer's audio tracks
+        final audioTracks = peer.stream?.getAudioTracks();
+        if (audioTracks != null) {
+          final isMuted = peer.micOn == false;
+          for (final t in audioTracks) {
+            t.enabled = !isMuted;
+          }
+        }
+      });
     }
   }
 
@@ -789,20 +1076,32 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   // Cleanup
   // ---------------------------------------------------------------
   Future<void> _cleanup() async {
+    if (Platform.isAndroid) {
+      try {
+        await _screenShareChannel.invokeMethod('stopMeetingService');
+      } catch (_) {}
+    }
     if (_roomName.isNotEmpty) {
       socket.emit('leave-room', {'roomName': _roomName});
       socket.emit('leave-waiting-room', {'roomName': _roomName});
     }
-    for (final pc in _peerConns.values) {
-      await pc.close();
-    }
+    // Copy to list first to avoid concurrent modification during iteration
+    final pcs = _peerConns.values.toList();
     _peerConns.clear();
-    for (final p in _peers) {
+    for (final pc in pcs) {
+      try { await pc.close(); } catch (_) {}
+    }
+    final peersToClose = List<_RemotePeer>.from(_peers);
+    _peers.clear();
+    for (final p in peersToClose) {
       try {
         p.renderer.srcObject = null;
         await p.renderer.dispose();
       } catch (_) {}
     }
+    _queuedCandidates.clear();
+    _remoteDescsSet.clear();
+    _signalingReady = false;
     await _stopStream(_localStream);
     _localStream = null;
     await _stopStream(_screenStream);
@@ -952,68 +1251,148 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   void _scrollChat() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_chatScroll.hasClients) {
-        _chatScroll.animateTo(
-          _chatScroll.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 250),
-          curve: Curves.easeOut,
-        );
+        _chatScroll.jumpTo(_chatScroll.position.maxScrollExtent);
+        Future.delayed(const Duration(milliseconds: 50), () {
+          if (_chatScroll.hasClients) {
+            _chatScroll.animateTo(
+              _chatScroll.position.maxScrollExtent,
+              duration: const Duration(milliseconds: 150),
+              curve: Curves.easeOut,
+            );
+          }
+        });
       }
     });
   }
 
+  void _toggleChat() {
+    _safeSetState(() {
+      _showChat = !_showChat;
+    });
+    if (_showChat) {
+      _scrollChat();
+    }
+  }
+
+  static const _screenShareChannel =
+      MethodChannel('com.example.edumeet/screen_share');
+
   Future<void> _startScreenShare() async {
     try {
-      final stream = await navigator.mediaDevices.getDisplayMedia({
-        'video': true,
-        'audio': false,
-      });
+
+      // Remember whether cam was on so we can restore it later, then turn it off
+      _camWasOnBeforeScreenShare = _camOn;
+      if (_camOn) {
+        _safeSetState(() => _camOn = false);
+        _localStream?.getVideoTracks().forEach((t) => t.enabled = false);
+      }
+
+      final isMobile = Platform.isAndroid || Platform.isIOS;
+      final targetWidth = isMobile ? 720 : 1280;
+      final targetHeight = isMobile ? 1280 : 720;
+
+      MediaStream? stream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          'video': {
+            'mandatory': {
+              'width': targetWidth,
+              'height': targetHeight,
+              'maxFrameRate': 15,
+            },
+          },
+          'audio': false,
+        });
+      } catch (_) {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          'video': true,
+          'audio': false,
+        });
+      }
       _screenStream = stream;
       _screenRenderer.srcObject = stream;
       final screenTrack = stream.getVideoTracks().first;
-      screenTrack.onEnded = () => _stopScreenShare();
+      // onEnded fires when the user stops sharing from the system UI.
+      // We only stop the screen share — we do NOT leave the meeting.
+      screenTrack.onEnded = () {
+        if (!_disposed) _stopScreenShare();
+      };
       _safeSetState(() => _isScreenSharing = true);
       socket.emit('media-state', {
         'roomName': _roomName,
         'micOn': _micOn,
-        'camOn': _camOn,
+        'camOn': false, // cam is always off during screen share
         'isScreenSharing': true,
       });
-      for (final pc in _peerConns.values) {
-        final senders = await pc.getSenders();
-        for (final s in senders) {
-          if (s.track?.kind == 'video') {
-            await s.replaceTrack(screenTrack);
+      // Replace existing video sender OR add a new one if camera was off
+      // Snapshot peer connections to avoid concurrent modification during async
+      final pcs = Map<String, RTCPeerConnection>.from(_peerConns);
+      for (final pc in pcs.values) {
+        if (_disposed) break;
+        try {
+          final senders = await pc.getSenders();
+          final videoSender =
+              senders.where((s) => s.track?.kind == 'video').firstOrNull;
+          if (videoSender != null) {
+            // Camera was on — swap the track
+            await videoSender.replaceTrack(screenTrack);
+          } else {
+            // Camera was off — add the screen track as a new sender
+            await pc.addTrack(screenTrack, stream);
           }
-        }
+        } catch (_) {}
       }
-    } catch (_) {
+    } catch (e) {
+      // If screen capture fails or was cancelled, restore state cleanly
+      if (_disposed) return;
+      if (_camWasOnBeforeScreenShare) {
+        _safeSetState(() => _camOn = true);
+        _localStream?.getVideoTracks().forEach((t) => t.enabled = true);
+      }
       toast.error('Could not share screen');
     }
   }
 
   Future<void> _stopScreenShare() async {
+    // Guard: if already stopped, do nothing
+    if (!_isScreenSharing) return;
+    _safeSetState(() => _isScreenSharing = false);
+
+    if (_isRecording) {
+      await _toggleRecording(true);
+    }
     await _stopStream(_screenStream);
     _screenStream = null;
-    _screenRenderer.srcObject = null;
-    final camTrack = _localStream?.getVideoTracks();
-    if (camTrack != null && camTrack.isNotEmpty) {
-      for (final pc in _peerConns.values) {
-        final senders = await pc.getSenders();
-        for (final s in senders) {
-          if (s.track?.kind == 'video') {
-            await s.replaceTrack(camTrack.first);
+    try { _screenRenderer.srcObject = null; } catch (_) {}
+
+    // Restore camera track to senders (either enabled or disabled based on previous state)
+    _safeSetState(() => _camOn = _camWasOnBeforeScreenShare);
+    _localStream?.getVideoTracks().forEach((t) => t.enabled = _camWasOnBeforeScreenShare);
+    
+    final camTracks = _localStream?.getVideoTracks();
+    if (camTracks != null && camTracks.isNotEmpty) {
+      final pcs = Map<String, RTCPeerConnection>.from(_peerConns);
+      for (final pc in pcs.values) {
+        if (_disposed) break;
+        try {
+          final senders = await pc.getSenders();
+          final videoSender =
+              senders.where((s) => s.track?.kind == 'video').firstOrNull;
+          if (videoSender != null) {
+            await videoSender.replaceTrack(camTracks.first);
           }
-        }
+        } catch (_) {}
       }
     }
-    _safeSetState(() => _isScreenSharing = false);
+
     socket.emit('media-state', {
       'roomName': _roomName,
       'micOn': _micOn,
-      'camOn': _camOn,
+      'camOn': _camWasOnBeforeScreenShare, // report restored state
       'isScreenSharing': false,
     });
   }
+
 
   void _muteAll() {
     Navigator.pop(context);
@@ -1038,17 +1417,201 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     }
   }
 
-  void _toggleRecording([bool force = false]) {
+  Future<void> _toggleRecording([bool force = false]) async {
+    final isMobile = Platform.isAndroid || Platform.isIOS;
+    final targetWidth = isMobile ? 720 : 1280;
+    final targetHeight = isMobile ? 1280 : 720;
+
+    // Non-host students must request permission first
     if (!_isHost && !_isRecording && !force) {
       toast.info('Requesting host permission to record...');
       socket.emit('record-request', {'roomName': _roomName});
       return;
     }
-    _safeSetState(() => _isRecording = !_isRecording);
-    if (_isRecording) {
-      toast.success('Recording started');
+
+    if (!_isRecording) {
+      // ── START RECORDING ─────────────────────────────────────────
+      try {
+        // Request storage permission — handle Android 9 (API 28) explicitly
+        if (Platform.isAndroid) {
+          bool storageOk = false;
+
+          // Android 9 and below require WRITE_EXTERNAL_STORAGE
+          final writeStatus = await Permission.storage.request();
+          if (writeStatus.isGranted || writeStatus.isLimited) {
+            storageOk = true;
+          } else {
+            // Android 13+ (API 33+): Permission.storage is deprecated.
+            // Try videos permission instead.
+            final videoStatus = await Permission.videos.request();
+            if (videoStatus.isGranted || videoStatus.isLimited) {
+              storageOk = true;
+            }
+          }
+
+          if (!storageOk) {
+            toast.error('Storage permission is required to save recordings.');
+            return;
+          }
+        }
+
+        // Capture screen: on Android 9 (API 28) getDisplayMedia is unreliable;
+        // detect by checking if screenStream is available or use local stream.
+        MediaStream? stream = _screenStream;
+        if (stream == null) {
+          // On Android 9 and below, getDisplayMedia is not supported reliably.
+          // Instead, fall through to record the local camera+mic stream.
+          bool useDisplayMedia = true;
+          if (Platform.isAndroid) {
+            try {
+              // Try to detect API level via a quick getDisplayMedia call with
+              // a short timeout — if it throws immediately we're on older Android.
+              final testFuture = navigator.mediaDevices.getDisplayMedia({
+                'video': true,
+                'audio': false,
+              });
+              stream = await testFuture.timeout(
+                const Duration(seconds: 8),
+                onTimeout: () => throw Exception('timeout'),
+              );
+              useDisplayMedia = false; // succeeded
+              _tempRecordStream = stream;
+            } catch (e) {
+              useDisplayMedia = false;
+              stream = null; // will fall back below
+            }
+          }
+
+          if (stream == null && useDisplayMedia) {
+            try {
+              stream = await navigator.mediaDevices.getDisplayMedia({
+                'video': {
+                  'mandatory': {
+                    'width': targetWidth,
+                    'height': targetHeight,
+                    'maxFrameRate': 15,
+                  },
+                },
+                'audio': false,
+              });
+              _tempRecordStream = stream;
+            } catch (_) {}
+          }
+
+          // Fallback: record the local camera/mic stream directly
+          if (stream == null) {
+            stream = _localStream;
+            if (stream == null) {
+              toast.error('No media stream available to record.');
+              return;
+            }
+            toast.info('Recording camera/microphone stream.');
+          }
+        }
+
+        final extDir = await getExternalStorageDirectory();
+        final dir = extDir ?? await getTemporaryDirectory();
+        final ts = DateTime.now().millisecondsSinceEpoch;
+        final path = '${dir.path}/edumeet_rec_$ts.mp4';
+
+        final recorder = MediaRecorder();
+        final videoTracks = stream.getVideoTracks();
+        // audioChannel INPUT routes the microphone and speaker audio into the recording
+        await recorder.start(
+          path,
+          videoTrack: videoTracks.isNotEmpty ? videoTracks.first : null,
+          audioChannel: RecorderAudioChannel.INPUT,
+        );
+
+        _mediaRecorder = recorder;
+        _safeSetState(() {
+          _isRecording = true;
+          _recordingFilePath = path;
+        });
+        toast.success('Recording started');
+      } catch (e) {
+        toast.error('Could not start recording: $e');
+      }
     } else {
-      toast.info('Recording saved. (Simulated)');
+      // ── STOP RECORDING & SAVE TO GALLERY ────────────────────────
+      await _stopAndSaveRecording();
+    }
+  }
+
+  /// Stops the active MediaRecorder and saves the file to the device gallery.
+  /// Safe to call even if no recording is active.
+  Future<void> _stopAndSaveRecording() async {
+    if (!_isRecording && _mediaRecorder == null) return;
+    _safeSetState(() => _isRecording = false);
+
+    try {
+      await _mediaRecorder?.stop();
+    } catch (_) {}
+    _mediaRecorder = null;
+
+    final tempStream = _tempRecordStream;
+    _tempRecordStream = null;
+    if (tempStream != null) {
+      for (final t in tempStream.getTracks()) {
+        try { await t.stop(); } catch (_) {}
+      }
+      try { await tempStream.dispose(); } catch (_) {}
+    }
+
+    final filePath = _recordingFilePath;
+    _recordingFilePath = null;
+
+    if (filePath == null) return;
+
+    try {
+      final file = File(filePath);
+      if (!await file.exists()) {
+        toast.error('Recording file not found.');
+        return;
+      }
+      final fileLength = await file.length();
+      if (fileLength == 0) {
+        toast.error('Recording failed: captured file is empty (0 bytes).');
+        try { await file.delete(); } catch (_) {}
+        return;
+      }
+
+      final fileName =
+          'EduMeet_${DateTime.now().millisecondsSinceEpoch}.mp4';
+
+      try {
+        await SaverGallery.saveFile(
+          filePath: filePath,
+          fileName: fileName,
+          androidRelativePath: 'Movies/EduMeet',
+          skipIfExists: false,
+        );
+      } catch (e) {
+        if (Platform.isAndroid) {
+          final moviesDir = Directory('/storage/emulated/0/Movies');
+          if (await moviesDir.exists()) {
+            await file.copy('${moviesDir.path}/$fileName');
+          } else {
+            final downloadDir = Directory('/storage/emulated/0/Download');
+            if (await downloadDir.exists()) {
+              await file.copy('${downloadDir.path}/$fileName');
+            } else {
+              rethrow;
+            }
+          }
+        } else {
+          rethrow;
+        }
+      }
+
+      toast.success('Recording saved to gallery 🎬');
+
+      // Clean up temp file
+      try {
+        await file.delete();
+      } catch (_) {}
+    } catch (e) {
+      toast.error('Could not save recording: $e');
     }
   }
 
@@ -1068,6 +1631,19 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   }
 
   Future<void> _leave() async {
+    // Auto-save any active recording before leaving so no footage is lost
+    if (_isRecording || _mediaRecorder != null) {
+      await _stopAndSaveRecording();
+    }
+    if (!_isHost) {
+      final hasHost = _peers.any((p) => p.isHost);
+      if (!hasHost && _peers.isEmpty) {
+        socket.emit('end-class', {'roomName': _roomName});
+        try {
+          await LecturesApi.end(widget.lectureId);
+        } catch (_) {}
+      }
+    }
     await _cleanup();
     if (mounted) context.go('/');
   }
@@ -1138,9 +1714,10 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   // ---------------------------------------------------------------
   @override
   Widget build(BuildContext context) {
+    Widget page;
     switch (_status) {
       case _Status.denied:
-        return _centeredCard(
+        page = _centeredCard(
           emoji: '\u{1F512}',
           title: 'Access denied',
           body: _deniedReason.isEmpty
@@ -1163,8 +1740,9 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
             ],
           ),
         );
+        break;
       case _Status.ended:
-        return _centeredCard(
+        page = _centeredCard(
           emoji: '\u{1F44B}',
           title: 'Class ended',
           body: 'Thanks for joining! See you next time.',
@@ -1173,8 +1751,9 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
             child: const Text('Back to library'),
           ),
         );
+        break;
       case _Status.connecting:
-        return const Scaffold(
+        page = const Scaffold(
           backgroundColor: AppColors.canvas,
           body: Center(
             child: Column(
@@ -1189,15 +1768,61 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
             ),
           ),
         );
+        break;
       case _Status.waiting:
-        return _waitingScreen();
+        page = _waitingScreen();
+        break;
       case _Status.prep:
-        return _prepScreen();
+        page = _prepScreen();
+        break;
       case _Status.live:
-        return _liveScreen();
+        page = _liveScreen();
+        break;
       case _Status.prompt:
-        return const SizedBox.shrink();
+        page = const SizedBox.shrink();
+        break;
     }
+
+    if (_status == _Status.connecting ||
+        _status == _Status.waiting ||
+        _status == _Status.prep ||
+        _status == _Status.live) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) async {
+          if (didPop) return; // already handled
+          // Show a confirmation dialog so back-press doesn't background the app
+          final leave = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              backgroundColor: const Color(0xFF1E293B),
+              title: const Text('Leave session?',
+                  style: TextStyle(color: Colors.white)),
+              content: const Text(
+                  'Are you sure you want to leave the classroom?',
+                  style: TextStyle(color: Colors.white70)),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('Stay',
+                      style: TextStyle(color: Colors.white60)),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('Leave',
+                      style: TextStyle(color: Color(0xFFEF4444))),
+                ),
+              ],
+            ),
+          );
+          if (leave == true && mounted) {
+            _leave();
+          }
+        },
+        child: page,
+      );
+    }
+    return page;
   }
 
   static const Color _bgDark = Color(0xFF0F172A);
@@ -1269,6 +1894,31 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
                   Text('\u{1F465} $others student(s) waiting',
                       style: const TextStyle(color: Colors.white54)),
                   const SizedBox(height: 12),
+                  if (_isHost) ...[
+                    AppButton(
+                      onPressed: () async {
+                        _safeSetState(() => _status = _Status.prep);
+                        try {
+                          await [Permission.camera, Permission.microphone].request();
+                          final stream = await navigator.mediaDevices.getUserMedia({
+                            'audio': true,
+                            'video': true,
+                          });
+                          if (_disposed) {
+                            await _stopStream(stream);
+                            return;
+                          }
+                          _localStream = stream;
+                          _localRenderer.srcObject = stream;
+                          _safeSetState(() {});
+                        } catch (_) {
+                          toast.error('Camera/microphone permission is required.');
+                        }
+                      },
+                      child: const Text('\u{1F680} Start Prep / Go Live'),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
                   AppButton(
                     variant: ButtonVariant.secondary,
                     onPressed: () => context.go('/catalog'),
@@ -1363,41 +2013,212 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     final isStreamViewer = isStreamMode && !_isHost;
     final visiblePeers =
         _peers.where((p) => !isStreamMode || p.isHost).toList();
+    final isPortrait = MediaQuery.of(context).orientation == Orientation.portrait;
+
+    final showControls = _controlsVisible || _showChat;
+    final disableAnimations = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 
     return Scaffold(
       backgroundColor: _bgDark,
       body: SafeArea(
-        child: Column(
-          children: [
-            _liveHeader(isStreamMode),
-            Expanded(
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Stack(
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: isStreamMode
-                              ? _streamTheater(visiblePeers)
-                              : _galleryGrid(visiblePeers),
-                        ),
-                        ..._reactions.map(_floatingReaction),
-                      ],
+        child: MouseRegion(
+          onHover: (_) => _resetControlsTimer(),
+          child: GestureDetector(
+            onTapDown: (_) => _resetControlsTimer(),
+            child: Stack(
+              children: [
+                Column(
+                  children: [
+                    _liveHeader(isStreamMode),
+                    Expanded(
+                      child: isPortrait
+                          ? Column(
+                              children: [
+                                Expanded(
+                                  child: Stack(
+                                    children: [
+                                      Padding(
+                                        padding: const EdgeInsets.all(12),
+                                        child: isStreamMode
+                                            ? _streamTheater(visiblePeers)
+                                            : _galleryGrid(visiblePeers),
+                                      ),
+                                      ..._reactions.map(_floatingReaction),
+                                    ],
+                                  ),
+                                ),
+                                if (_showChat) _resizableChatPanel(),
+                              ],
+                            )
+                          : Row(
+                              children: [
+                                Expanded(
+                                  child: Stack(
+                                    children: [
+                                      Padding(
+                                        padding: const EdgeInsets.all(12),
+                                        child: isStreamMode
+                                            ? _streamTheater(visiblePeers)
+                                            : _galleryGrid(visiblePeers),
+                                      ),
+                                      ..._reactions.map(_floatingReaction),
+                                    ],
+                                  ),
+                                ),
+                                if (_showChat)
+                                  SizedBox(
+                                    width: 300,
+                                    child: DecoratedBox(
+                                      decoration: const BoxDecoration(
+                                        border: Border(
+                                            left: BorderSide(color: AppColors.line))),
+                                      child: _chatPanel(),
+                                    ),
+                                  ),
+                                if (_showPollPanel)
+                                  SizedBox(
+                                    width: 300,
+                                    child: DecoratedBox(
+                                      decoration: const BoxDecoration(
+                                        border: Border(
+                                            left: BorderSide(color: AppColors.line))),
+                                      child: _pollPanel(),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                    ),
+                    const SizedBox(height: 80),
+                  ],
+                ),
+                Positioned(
+                  bottom: 8,
+                  left: 0,
+                  right: 0,
+                  child: AnimatedOpacity(
+                    opacity: showControls ? 1.0 : 0.0,
+                    duration: disableAnimations ? Duration.zero : const Duration(milliseconds: 250),
+                    child: IgnorePointer(
+                      ignoring: !showControls,
+                      child: _liveControls(isStreamViewer),
                     ),
                   ),
-                  if (_showChat) _chatPanel(),
-                ],
-              ),
+                ),
+                if (_isRecording)
+                  Positioned(
+                    top: 60,
+                    right: 16,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: AppColors.red500.withOpacity(0.9),
+                        borderRadius: BorderRadius.circular(999),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withOpacity(0.4),
+                            blurRadius: 4,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: const BoxDecoration(
+                              color: Colors.white,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          const Text(
+                            'REC',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            _liveControls(isStreamViewer),
-          ],
+          ),
         ),
       ),
     );
   }
 
   Widget _galleryGrid(List<_RemotePeer> visiblePeers) {
+    // ── Screen-share promotion ──────────────────────────────────────────
+    // When anyone is screen sharing, promote their tile to a large stage
+    // and show everyone else in a small horizontal strip below.
+    // This ensures: students still see their own cam tile; the screen share
+    // is big and readable; nobody's video is hidden.
+    final localSharing = _isScreenSharing;
+    final remoteSharingPeer =
+        visiblePeers.where((p) => p.isScreenSharing == true).firstOrNull;
+    final anyoneSharing = localSharing || remoteSharingPeer != null;
+
+    if (anyoneSharing && _pinnedUser == null) {
+      final Widget bigTile = localSharing
+          ? _localTile(big: true)
+          : _remoteTile(remoteSharingPeer!, big: true);
+
+      // All OTHER participants (not the sharer) go in the small strip
+      final List<Widget> smallTiles = [
+        if (!localSharing) _localTile(),
+        ...visiblePeers
+            .where((p) => p.isScreenSharing != true)
+            .map(_remoteTile),
+      ];
+
+      final isPortrait =
+          MediaQuery.of(context).orientation == Orientation.portrait;
+      if (isPortrait) {
+        return Column(
+          children: [
+            Expanded(flex: 5, child: bigTile),
+            if (smallTiles.isNotEmpty)
+              Container(
+                height: 110,
+                margin: const EdgeInsets.only(top: 10),
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: smallTiles.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 10),
+                  itemBuilder: (_, i) =>
+                      SizedBox(width: 90, child: smallTiles[i]),
+                ),
+              ),
+          ],
+        );
+      } else {
+        return Row(
+          children: [
+            Expanded(flex: 5, child: bigTile),
+            if (smallTiles.isNotEmpty)
+              Container(
+                width: 150,
+                margin: const EdgeInsets.only(left: 10),
+                child: ListView.separated(
+                  scrollDirection: Axis.vertical,
+                  itemCount: smallTiles.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  itemBuilder: (_, i) =>
+                      SizedBox(height: 110, child: smallTiles[i]),
+                ),
+              ),
+          ],
+        );
+      }
+    }
+    // ── Normal grid (no screen share) ───────────────────────────────────
     final tiles = <Widget>[
       _localTile(),
       ...visiblePeers.map(_remoteTile),
@@ -1522,14 +2343,15 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
         );
       }
     } else {
-      final cols = count <= 4 ? 2 : (isPortrait ? 2 : 3);
-      final aspect = isPortrait ? 0.8 : 1.33;
-      return GridView.count(
-        crossAxisCount: cols,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
-        childAspectRatio: aspect,
-        children: tiles,
+      return GridView.builder(
+        gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+          maxCrossAxisExtent: isPortrait ? 200.0 : 280.0,
+          mainAxisSpacing: 12,
+          crossAxisSpacing: 12,
+          childAspectRatio: isPortrait ? 0.85 : 1.33,
+        ),
+        itemCount: tiles.length,
+        itemBuilder: (context, index) => tiles[index],
       );
     }
   }
@@ -1585,14 +2407,22 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
 
   Widget _localTile({bool big = false}) {
     final showScreen = _isScreenSharing;
+    final myLabel = _isRecording
+        ? '${_user?.name ?? 'You'} 🔴 Recording'
+        : showScreen
+            ? '${_user?.name ?? 'You'} 🖥️ Sharing'
+            : '${_user?.name ?? 'You'} ${_isHost ? '(Host)' : '(Student)'}';
     return _Tile(
-      label: '${_user?.name ?? 'You'} ${_isHost ? '(Host)' : '(Student)'}',
+      label: myLabel,
       isHost: _isHost,
       micOn: _micOn,
       camOn: _camOn || showScreen,
       handRaised: _handRaised,
       isPinned: _pinnedUser == 'local',
-      onPin: () => _safeSetState(() => _pinnedUser = _pinnedUser == 'local' ? null : 'local'),
+      onPin: _isStreamFlag
+          ? null
+          : () => _safeSetState(
+              () => _pinnedUser = _pinnedUser == 'local' ? null : 'local'),
       child: showScreen
           ? RTCVideoView(_screenRenderer,
               objectFit:
@@ -1608,18 +2438,24 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   }
 
   Widget _remoteTile(_RemotePeer p, {bool big = false}) {
-    final camOn = p.camOn != false;
+    final camOn = (p.camOn != false) || (p.isScreenSharing == true);
+    final remoteLabel = p.isScreenSharing == true
+        ? '${p.displayName} 🖥️ Sharing'
+        : '${p.displayName} ${p.isHost ? '(Host)' : '(Student)'}';
     return _Tile(
-      label: '${p.displayName} ${p.isHost ? '(Host)' : '(Student)'}',
+      label: remoteLabel,
       isHost: p.isHost,
       micOn: p.micOn != false,
       camOn: camOn,
       handRaised: p.handRaised,
       isPinned: _pinnedUser == p.id,
-      onPin: () => _safeSetState(() => _pinnedUser = _pinnedUser == p.id ? null : p.id),
+      onPin: _isStreamFlag
+          ? null
+          : () => _safeSetState(
+              () => _pinnedUser = _pinnedUser == p.id ? null : p.id),
       child: camOn
           ? RTCVideoView(p.renderer,
-              objectFit: p.isScreenSharing == true 
+              objectFit: p.isScreenSharing == true
                   ? RTCVideoViewObjectFit.RTCVideoViewObjectFitContain
                   : RTCVideoViewObjectFit.RTCVideoViewObjectFitCover)
           : _cameraOffPlaceholder(p.displayName),
@@ -1634,7 +2470,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
         child: Container(
           width: 72,
           height: 72,
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             gradient: kBrandGradient,
             shape: BoxShape.circle,
           ),
@@ -1712,6 +2548,10 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       child: Row(
         children: [
           _pulseTag(tag, tagColor),
+          if (_isRecording) ...[
+            const SizedBox(width: 8),
+            _pulseTag('REC', AppColors.red500),
+          ],
           const SizedBox(width: 12),
           Expanded(
             child: Text(_title,
@@ -1735,6 +2575,10 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       child: Row(
         children: [
           _pulseTag(isStreamMode ? 'STREAMING' : 'LIVE', AppColors.red500),
+          if (_isRecording) ...[
+            const SizedBox(width: 8),
+            _pulseTag('REC', AppColors.red500),
+          ],
           const SizedBox(width: 12),
           Expanded(
             child: Text(_title,
@@ -1744,11 +2588,6 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
           ),
           if (!(isStreamMode && !_isHost))
             _participantsButton(),
-          IconButton(
-            tooltip: 'Chat',
-            onPressed: () => _safeSetState(() => _showChat = !_showChat),
-            icon: const Icon(Icons.chat_bubble_outline, color: Colors.white70),
-          ),
         ],
       ),
     );
@@ -1761,31 +2600,33 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       color: Colors.white,
       itemBuilder: (_) {
         final items = <PopupMenuEntry<String>>[];
-        if (_isHost && _lectureType != LectureType.stream) {
-          items.add(PopupMenuItem(
-            enabled: false,
-            child: Row(
-              children: [
-                Expanded(
-                    child: TextButton(
-                        onPressed: _muteAll,
-                        child: const Text('Mute All'))),
-                Expanded(
-                    child: TextButton(
-                        onPressed: _unlockMics,
-                        child: const Text('Unlock'))),
-                Expanded(
-                    child: TextButton(
-                        onPressed: _camOffEveryone,
-                        child: const Text('Cams Off'))),
-              ],
-            ),
-          ));
+        if (_isHost) {
+          if (_lectureType != LectureType.stream) {
+            items.add(PopupMenuItem(
+              enabled: false,
+              child: Row(
+                children: [
+                  Expanded(
+                      child: TextButton(
+                          onPressed: _muteAll,
+                          child: const Text('Mute All'))),
+                  Expanded(
+                      child: TextButton(
+                          onPressed: _unlockMics,
+                          child: const Text('Unlock'))),
+                  Expanded(
+                      child: TextButton(
+                          onPressed: _camOffEveryone,
+                          child: const Text('Cams Off'))),
+                ],
+              ),
+            ));
+          }
           final waiting =
               _waitingUsers.where((u) => !u.isHost).toList();
           for (final wu in waiting) {
             items.add(PopupMenuItem(
-              enabled: false,
+              enabled: true,
               child: Row(
                 children: [
                   Expanded(child: Text(wu.name)),
@@ -1823,43 +2664,45 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
         ));
         for (final p in _peers) {
           items.add(PopupMenuItem(
-            enabled: false,
+            enabled: true,
             child: Row(
               children: [
                 Expanded(
                     child: Text(
                         '${p.displayName} ${p.isHost ? '(Host)' : ''} ${p.handRaised ? '\u270B' : ''}')),
                 if (_isHost && !p.isHost) ...[
-                  IconButton(
-                    iconSize: 18,
-                    onPressed: () {
-                        Navigator.pop(context);
-                        socket.emit('force-mute-user', {'targetUserId': p.socketId});
-                        _updatePeer(p.socketId, (peer) => peer.micOn = false);
-                        toast.success('Muted ${p.displayName}');
-                    },
-                    icon: Icon(
-                        p.micOn != false ? Icons.mic : Icons.mic_off,
-                        color: p.micOn != false
-                            ? AppColors.ink600
-                            : AppColors.red500),
-                  ),
-                  IconButton(
-                    iconSize: 18,
-                    onPressed: () {
-                        Navigator.pop(context);
-                        socket.emit('force-cam-off', {'targetUserId': p.socketId});
-                        _updatePeer(p.socketId, (peer) => peer.camOn = false);
-                        toast.success('Turned off camera for ${p.displayName}');
-                    },
-                    icon: Icon(
-                        p.camOn != false
-                            ? Icons.videocam
-                            : Icons.videocam_off,
-                        color: p.camOn != false
-                            ? AppColors.ink600
-                            : AppColors.red500),
-                  ),
+                  if (_lectureType != LectureType.stream) ...[
+                    IconButton(
+                      iconSize: 18,
+                      onPressed: () {
+                          Navigator.pop(context);
+                          socket.emit('force-mute-user', {'targetUserId': p.socketId});
+                          _updatePeer(p.socketId, (peer) => peer.micOn = false);
+                          toast.success('Muted ${p.displayName}');
+                      },
+                      icon: Icon(
+                          p.micOn != false ? Icons.mic : Icons.mic_off,
+                          color: p.micOn != false
+                              ? AppColors.ink600
+                              : AppColors.red500),
+                    ),
+                    IconButton(
+                      iconSize: 18,
+                      onPressed: () {
+                          Navigator.pop(context);
+                          socket.emit('force-cam-off', {'targetUserId': p.socketId});
+                          _updatePeer(p.socketId, (peer) => peer.camOn = false);
+                          toast.success('Turned off camera for ${p.displayName}');
+                      },
+                      icon: Icon(
+                          p.camOn != false
+                              ? Icons.videocam
+                              : Icons.videocam_off,
+                          color: p.camOn != false
+                              ? AppColors.ink600
+                              : AppColors.red500),
+                    ),
+                  ],
                   IconButton(
                     iconSize: 18,
                     onPressed: () {
@@ -1965,19 +2808,20 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
   // ---- Controls bar ----
   Widget _controlsBar({required List<Widget> children, Widget? trailing}) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: const BoxDecoration(
-        color: Color(0xE60F172A),
-        border: Border(top: BorderSide(color: Colors.white10)),
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xEA0F172A),
+        borderRadius: BorderRadius.circular(AppRadius.xl),
+        border: Border.all(color: Colors.white12),
       ),
-      child: Row(
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 8,
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(children: children),
-            ),
-          ),
+          ...children,
           if (trailing != null) trailing,
         ],
       ),
@@ -1989,7 +2833,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     if (isStreamViewer) {
       children.add(_miniControl(
           true, Icons.chat_bubble, Icons.chat_bubble, 'Chat',
-          () => _safeSetState(() => _showChat = !_showChat)));
+          _toggleChat));
       children.add(_miniControl(_isRecording, Icons.fiber_manual_record,
           Icons.fiber_manual_record, _isRecording ? 'Stop Rec' : 'Record', () {
         if (_isRecording) {
@@ -1998,6 +2842,14 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
           _showRecordConfirm();
         }
       }));
+      if (!_reactionsDisabled) {
+        children.add(Padding(
+          padding: const EdgeInsets.only(left: 8),
+          child: _reactionBar(const [
+            '\u{1F44D}', '\u2764\uFE0F', '\u{1F602}', '\u{1F389}', '\u{1F914}'
+          ]),
+        ));
+      }
     } else {
       children.add(_miniControl(
           _micOn, Icons.mic, Icons.mic_off, 'Mic', _toggleMic));
@@ -2005,13 +2857,28 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
           _camOn, Icons.videocam, Icons.videocam_off, 'Cam', _toggleCam));
       children.add(_miniControl(true, Icons.cameraswitch, Icons.cameraswitch,
           'Flip', _switchCamera));
+      // Chat button for everyone in interactive/host mode
+      children.add(_miniControl(
+          _showChat, Icons.chat_bubble_outline, Icons.chat_bubble, 'Chat', () {
+        _safeSetState(() {
+          _showChat = !_showChat;
+          if (_showChat) _showPollPanel = false;
+        });
+      }));
+      children.add(_miniControl(
+          _showPollPanel, Icons.poll_outlined, Icons.poll, 'Poll', () {
+        _safeSetState(() {
+          _showPollPanel = !_showPollPanel;
+          if (_showPollPanel) _showChat = false;
+        });
+      }));
       if (_isHost) {
         children.add(_miniControl(_isScreenSharing, Icons.present_to_all,
             Icons.present_to_all, 'Present',
             _isScreenSharing ? _stopScreenShare : _startScreenShare));
         children.add(_miniControl(_isRecording, Icons.fiber_manual_record,
             Icons.fiber_manual_record, _isRecording ? 'Stop Rec' : 'Record',
-            _toggleRecording));
+            () => _toggleRecording()));
         children.add(_miniControl(!_reactionsDisabled, Icons.celebration,
             Icons.block, _reactionsDisabled ? 'Enable' : 'Disable', () {
           socket.emit('toggle-reactions',
@@ -2053,7 +2920,9 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
       trailing: AppButton(
         size: ButtonSize.sm,
         variant: ButtonVariant.danger,
-        onPressed: _isHost ? _showLeaveOptions : _leave,
+        onPressed: _isHost 
+            ? (_lectureType == LectureType.stream ? _endForAll : _showLeaveOptions) 
+            : _leave,
         child: const Text('Leave'),
       ),
     );
@@ -2090,15 +2959,67 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     );
   }
 
+  // ---- Resizable chat panel (portrait mode) ----
+  Widget _resizableChatPanel() {
+    final mediaQuery = MediaQuery.of(context);
+    final screenHeight = mediaQuery.size.height;
+    final keyboardHeight = mediaQuery.viewInsets.bottom;
+    final topPadding = mediaQuery.viewPadding.top;
+    final bottomPadding = mediaQuery.viewPadding.bottom;
+
+    // Calculate available space in the primary Column
+    final mainAvailableHeight = screenHeight - keyboardHeight - topPadding - bottomPadding - 110;
+
+    // Reserve at least 180px for the video so we never overflow
+    final maxChatH = (mainAvailableHeight - 180.0).clamp(180.0, 450.0);
+    // Allow chat height to shrink down if viewport is heavily restricted
+    final minChatH = 180.0.clamp(120.0, maxChatH);
+
+    final displayHeight = _chatHeight.clamp(minChatH, maxChatH);
+
+    return GestureDetector(
+      onVerticalDragUpdate: (d) {
+        _safeSetState(() {
+          _chatHeight =
+              (_chatHeight - d.delta.dy).clamp(minChatH, maxChatH);
+        });
+      },
+      child: SizedBox(
+        height: displayHeight,
+        child: _chatPanel(showDragHandle: true),
+      ),
+    );
+  }
+
   // ---- Chat panel ----
-  Widget _chatPanel() {
+  Widget _chatPanel({bool showDragHandle = false}) {
     return Container(
-      width: 320,
       color: AppColors.surface,
       child: Column(
         children: [
+          // Drag handle (stream mode only)
+          if (showDragHandle)
+            MouseRegion(
+              cursor: SystemMouseCursors.resizeUpDown,
+              child: Container(
+                width: double.infinity,
+                color: AppColors.surface,
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: AppColors.ink300,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          // Header row
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             decoration: const BoxDecoration(
               border: Border(bottom: BorderSide(color: AppColors.line)),
             ),
@@ -2108,12 +3029,15 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
                     style: TextStyle(fontWeight: FontWeight.w700)),
                 const Spacer(),
                 IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
                   onPressed: () => _safeSetState(() => _showChat = false),
                   icon: const Icon(Icons.close, size: 18),
                 ),
               ],
             ),
           ),
+          // Messages list — Expanded so it fills remaining space
           Expanded(
             child: _messages.isEmpty
                 ? const Center(
@@ -2121,14 +3045,15 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
                         style: TextStyle(color: AppColors.ink400)))
                 : ListView.builder(
                     controller: _chatScroll,
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
                     itemCount: _messages.length,
                     itemBuilder: (_, i) => _chatBubble(_messages[i]),
                   ),
           ),
           if (_isHost) _chatRecipientBar(),
+          // Input row
           Container(
-            padding: const EdgeInsets.all(12),
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
             decoration: const BoxDecoration(
               border: Border(top: BorderSide(color: AppColors.line)),
             ),
@@ -2137,12 +3062,13 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
                 Expanded(
                   child: TextField(
                     controller: _chatInput,
+                    onTap: _scrollChat,
                     onSubmitted: (_) => _sendChat(),
                     decoration: InputDecoration(
                       hintText: 'Type a message...',
                       isDense: true,
                       contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 10),
+                          horizontal: 12, vertical: 8),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(AppRadius.md),
                         borderSide:
@@ -2168,56 +3094,70 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     final ts = DateTime.fromMillisecondsSinceEpoch(m.timestamp);
     final time =
         '${ts.hour.toString().padLeft(2, '0')}:${ts.minute.toString().padLeft(2, '0')}';
+    final isMe = m.dbUserId == _user?.id;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
-      child: Column(
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Flexible(
-                child: Text(m.senderName,
-                    style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.brand600)),
-              ),
-              if (m.isPrivate)
-                Container(
-                  margin: const EdgeInsets.only(left: 6),
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 6, vertical: 1),
-                  decoration: BoxDecoration(
-                    color: AppColors.purple500.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    m.userId == _socketId
-                        ? 'Private to ${m.targetName ?? ''}'
-                        : 'Private to You',
-                    style: const TextStyle(
-                        fontSize: 10, color: AppColors.purple500),
-                  ),
-                ),
-              const Spacer(),
-              if (_isHost && m.dbUserId != null && m.dbUserId != _user?.id)
-                InkWell(
-                  onTap: () => _openModMenu(m),
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
-                    child: Icon(Icons.more_vert,
-                        size: 16, color: AppColors.ink400),
-                  ),
-                ),
-            ],
+          Avatar(
+            name: m.senderName,
+            avatarUrl: isMe ? _user?.avatarUrl : null,
+            size: 28,
           ),
-          const SizedBox(height: 2),
-          Text(m.message,
-              style: const TextStyle(
-                  fontSize: 14, color: AppColors.ink700)),
-          Text(time,
-              style: const TextStyle(
-                  fontSize: 10, color: AppColors.ink400)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(m.senderName,
+                          style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.brand600)),
+                    ),
+                    if (m.isPrivate)
+                      Container(
+                        margin: const EdgeInsets.only(left: 6),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: AppColors.purple500.withOpacity(0.15),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          m.userId == _socketId
+                              ? 'Private to ${m.targetName ?? ''}'
+                              : 'Private to You',
+                          style: const TextStyle(
+                              fontSize: 10, color: AppColors.purple500),
+                        ),
+                      ),
+                    const Spacer(),
+                    if (_isHost && m.dbUserId != null && m.dbUserId != _user?.id)
+                      InkWell(
+                        onTap: () => _openModMenu(m),
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(Icons.more_vert,
+                              size: 16, color: AppColors.ink400),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(m.message,
+                    style: const TextStyle(
+                        fontSize: 14, color: AppColors.ink700)),
+                Text(time,
+                    style: const TextStyle(
+                        fontSize: 10, color: AppColors.ink400)),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -2238,7 +3178,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
           Expanded(
             child: DropdownButtonHideUnderline(
               child: DropdownButton<String>(
-                value: _peers.any((p) => p.id == _chatRecipient)
+                value: _peers.any((p) => p.socketId == _chatRecipient)
                     ? _chatRecipient
                     : 'everyone',
                 isExpanded: true,
@@ -2247,7 +3187,7 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
                   const DropdownMenuItem(
                       value: 'everyone', child: Text('Everyone')),
                   for (final p in _peers)
-                    DropdownMenuItem(value: p.id, child: Text(p.displayName)),
+                    DropdownMenuItem(value: p.socketId, child: Text(p.displayName)),
                 ],
                 onChanged: (v) =>
                     _safeSetState(() => _chatRecipient = v ?? 'everyone'),
@@ -2294,6 +3234,300 @@ class _LiveClassRoomState extends State<LiveClassRoom> {
     if (action != null && m.dbUserId != null) {
       _handleModerate(m.dbUserId!, action[0] as String, action[1] as int?);
     }
+  }
+
+  Widget _pollPanel() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final totalVotes = _quizVotes.reduce((a, b) => a + b);
+
+    Widget header = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: const BoxDecoration(
+        border: Border(bottom: BorderSide(color: AppColors.line)),
+      ),
+      child: Row(
+        children: [
+          const Text(
+            'Live Quiz & Polls',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              color: AppColors.primaryNavy,
+            ),
+          ),
+          const Spacer(),
+          IconButton(
+            icon: const Icon(Icons.close, size: 18),
+            onPressed: () => _safeSetState(() => _showPollPanel = false),
+          ),
+        ],
+      ),
+    );
+
+    Widget content;
+    if (_isHost) {
+      // Teacher controls
+      if (!_activeQuizLaunched) {
+        content = Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Launch a Poll',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.ink700),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: isDark ? const Color(0xFF1E243A) : const Color(0xFFF8FAFF),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.line),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _activeQuestion,
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
+                    ),
+                    const SizedBox(height: 8),
+                    for (int i = 0; i < _quizOptions.length; i++)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text('${String.fromCharCode(65 + i)}) ${_quizOptions[i]}',
+                            style: const TextStyle(fontSize: 12, color: AppColors.ink500)),
+                      ),
+                  ],
+                ),
+              ),
+              const Spacer(),
+              AppButton(
+                fullWidth: true,
+                onPressed: () => _safeSetState(() => _activeQuizLaunched = true),
+                child: const Text('Launch Quiz to Class'),
+              ),
+            ],
+          ),
+        );
+      } else {
+        // Show live results to teacher
+        content = Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Live Results',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.green500)),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: AppColors.green500.withOpacity(0.15),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Text('Active', style: TextStyle(fontSize: 10, color: AppColors.green500, fontWeight: FontWeight.bold)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Text(_activeQuestion, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+              const SizedBox(height: 16),
+              for (int i = 0; i < _quizOptions.length; i++) ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('${String.fromCharCode(65 + i)}) ${_quizOptions[i]}', style: const TextStyle(fontSize: 12)),
+                    Text('${_quizVotes[i]} votes', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: totalVotes == 0 ? 0 : _quizVotes[i] / totalVotes,
+                    minHeight: 6,
+                    backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFE2E8F0),
+                    valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF6366F1)),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+              const Spacer(),
+              AppButton(
+                fullWidth: true,
+                variant: ButtonVariant.danger,
+                onPressed: () => _safeSetState(() {
+                  _activeQuizLaunched = false;
+                  _studentSubmitted = false;
+                  _selectedStudentAnswer = null;
+                }),
+                child: const Text('End Quiz'),
+              ),
+            ],
+          ),
+        );
+      }
+    } else {
+      // Student view
+      if (!_activeQuizLaunched) {
+        content = const Center(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.hourglass_empty_rounded, size: 36, color: AppColors.ink400),
+                SizedBox(height: 12),
+                Text(
+                  'Waiting for teacher to launch a quiz...',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: AppColors.ink500, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        );
+      } else if (!_studentSubmitted) {
+        // Let student vote
+        content = Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Active Quiz',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF6366F1))),
+              const SizedBox(height: 12),
+              Text(_activeQuestion, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+              const SizedBox(height: 16),
+              for (int i = 0; i < _quizOptions.length; i++) ...[
+                InkWell(
+                  onTap: () => _safeSetState(() => _selectedStudentAnswer = i),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: _selectedStudentAnswer == i
+                          ? const Color(0xFF6366F1).withOpacity(0.08)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: _selectedStudentAnswer == i ? const Color(0xFF6366F1) : AppColors.line,
+                        width: 1.5,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 20,
+                          height: 20,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: _selectedStudentAnswer == i ? const Color(0xFF6366F1) : AppColors.ink400,
+                              width: 1.5,
+                            ),
+                            color: _selectedStudentAnswer == i ? const Color(0xFF6366F1) : Colors.transparent,
+                          ),
+                          alignment: Alignment.center,
+                          child: _selectedStudentAnswer == i
+                              ? const Icon(Icons.check, size: 12, color: Colors.white)
+                              : null,
+                        ),
+                        const SizedBox(width: 12),
+                        Text(_quizOptions[i], style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              const Spacer(),
+              AppButton(
+                fullWidth: true,
+                onPressed: _selectedStudentAnswer == null
+                    ? null
+                    : () => _safeSetState(() {
+                          _studentSubmitted = true;
+                          _quizVotes[_selectedStudentAnswer!] += 1;
+                        }),
+                child: const Text('Submit Answer'),
+              ),
+            ],
+          ),
+        );
+      } else {
+        // Show results to student
+        content = Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.check_circle_rounded, color: AppColors.green500, size: 18),
+                  SizedBox(width: 8),
+                  Text('Answer Submitted!',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.green500)),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Text(_activeQuestion, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+              const SizedBox(height: 20),
+              for (int i = 0; i < _quizOptions.length; i++) ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      '${_quizOptions[i]} ${i == _selectedStudentAnswer ? "(Your Choice)" : ""}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: i == _selectedStudentAnswer ? FontWeight.bold : FontWeight.normal,
+                        color: i == _selectedStudentAnswer ? const Color(0xFF6366F1) : AppColors.textPrimary,
+                      ),
+                    ),
+                    Text('${_quizVotes[i]} votes', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: totalVotes == 0 ? 0 : _quizVotes[i] / totalVotes,
+                    minHeight: 6,
+                    backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFE2E8F0),
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      i == _selectedStudentAnswer ? const Color(0xFF6366F1) : const Color(0xFF94A3B8),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+              const Spacer(),
+              const Center(
+                child: Text(
+                  'Waiting for teacher to end the quiz.',
+                  style: TextStyle(fontSize: 11, color: AppColors.ink400),
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+    }
+
+    return Container(
+      color: AppColors.surface,
+      child: Column(
+        children: [
+          header,
+          Expanded(child: content),
+        ],
+      ),
+    );
   }
 
   void _showRecordConfirm() async {
@@ -2501,12 +3735,14 @@ class _Tile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ClipRRect(
+    final disableAnimations = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+
+    Widget tileContent = ClipRRect(
       borderRadius: BorderRadius.circular(AppRadius.xl),
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Container(color: const Color(0xFF334155)),
+          Container(color: const Color(0xFF1E293B)),
           child,
           if (handRaised)
             Positioned(
@@ -2605,5 +3841,62 @@ class _Tile extends StatelessWidget {
         ],
       ),
     );
+
+    final speakRing = micOn && !disableAnimations
+        ? RepaintBoundary(
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(AppRadius.xl + 4),
+                border: Border.all(
+                  color: const Color(0xFF6366F1),
+                  width: 3.0,
+                ),
+              ),
+            )
+            .animate(onPlay: (c) => c.repeat(reverse: true))
+            .custom(
+              duration: 1200.ms,
+              builder: (context, val, child) => DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(AppRadius.xl + 4),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFF00D4FF).withOpacity(0.3 + 0.5 * val),
+                      blurRadius: 16 + 16 * val,
+                      spreadRadius: 1 + 4 * val,
+                    )
+                  ],
+                ),
+                child: child,
+              ),
+            ),
+          )
+        : const SizedBox.shrink();
+
+    return RepaintBoundary(
+      child: Padding(
+        padding: const EdgeInsets.all(4),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            if (micOn && !disableAnimations)
+              Positioned.fill(
+                child: speakRing,
+              ),
+            Positioned.fill(
+              child: tileContent,
+            ),
+          ],
+        ),
+      ),
+    )
+        .animate()
+        .fadeIn(duration: 400.ms)
+        .scale(
+          begin: const Offset(0.92, 0.92),
+          end: const Offset(1.0, 1.0),
+          duration: 400.ms,
+          curve: Curves.easeOutCubic,
+        );
   }
 }

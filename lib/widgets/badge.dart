@@ -1,10 +1,21 @@
 import 'package:flutter/material.dart';
-
+import 'package:flutter_animate/flutter_animate.dart';
 import '../theme/app_theme.dart';
 
 enum BadgeTone { brand, neutral, success, warning, danger, info }
 
-/// Small pill label — ported from components/ui/Badge.tsx.
+LinearGradient _badgeGradient(BadgeTone tone) {
+  switch (tone) {
+    case BadgeTone.brand:   return const LinearGradient(colors: [Color(0xFF6366F1), Color(0xFF8B5CF6)]);
+    case BadgeTone.success: return const LinearGradient(colors: [Color(0xFF22C55E), Color(0xFF16A34A)]);
+    case BadgeTone.warning: return const LinearGradient(colors: [Color(0xFFF59E0B), Color(0xFFF97316)]);
+    case BadgeTone.danger:  return const LinearGradient(colors: [Color(0xFFEF4444), Color(0xFFEC4899)]);
+    case BadgeTone.info:    return const LinearGradient(colors: [Color(0xFF00D4FF), Color(0xFF6366F1)]);
+    case BadgeTone.neutral: return const LinearGradient(colors: [Color(0xFF64748B), Color(0xFF475569)]);
+  }
+}
+
+/// Small pill label — upgraded with colorful gradients, custom icons, and pulsing indicators.
 class AppBadge extends StatelessWidget {
   final String label;
   final BadgeTone tone;
@@ -19,51 +30,51 @@ class AppBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    late Color bg;
-    late Color fg;
-    switch (tone) {
-      case BadgeTone.brand:
-        bg = AppColors.brand50;
-        fg = AppColors.brand700;
-        break;
-      case BadgeTone.neutral:
-        bg = AppColors.ink100;
-        fg = AppColors.ink700;
-        break;
-      case BadgeTone.success:
-        bg = const Color(0xFFDCFCE7);
-        fg = const Color(0xFF15803D);
-        break;
-      case BadgeTone.warning:
-        bg = const Color(0xFFFEF3C7);
-        fg = const Color(0xFF92400E);
-        break;
-      case BadgeTone.danger:
-        bg = const Color(0xFFFEE2E2);
-        fg = const Color(0xFFB91C1C);
-        break;
-      case BadgeTone.info:
-        bg = const Color(0xFFEDE9FE);
-        fg = const Color(0xFF6D28D9);
-        break;
-    }
+    final gradient = _badgeGradient(tone);
+    final isLive = label.toUpperCase() == 'LIVE';
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: bg,
+        gradient: gradient,
         borderRadius: BorderRadius.circular(AppRadius.pill),
+        boxShadow: [
+          BoxShadow(
+            color: gradient.colors.first.withOpacity(0.35),
+            blurRadius: 8,
+            spreadRadius: -1,
+            offset: const Offset(0, 2),
+          ),
+        ],
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (icon != null) ...[
-            Icon(icon, size: 12, color: fg),
-            const SizedBox(width: 4),
+          if (isLive)
+            Container(
+              width: 6,
+              height: 6,
+              margin: const EdgeInsets.only(right: 6),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                shape: BoxShape.circle,
+              ),
+            )
+                .animate(onPlay: (c) => c.repeat(reverse: true))
+                .fadeIn(duration: 600.ms)
+                .scaleXY(begin: 0.7, end: 1.3, duration: 600.ms)
+          else if (icon != null) ...[
+            Icon(icon, size: 12, color: Colors.white),
+            const SizedBox(width: 5),
           ],
           Text(
             label,
-            style: TextStyle(
-                color: fg, fontSize: 11.5, fontWeight: FontWeight.w600),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.3,
+            ),
           ),
         ],
       ),

@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -9,12 +12,14 @@ import '../models/models.dart';
 import '../services/courses_api.dart';
 import '../services/socket_service.dart';
 import '../theme/app_theme.dart';
+import '../theme/motion.dart';
 import 'toast.dart';
 
 const String kRemindersKey = 'edumeet_reminders';
 
 /// Notification bell with live socket updates + scheduled reminders.
 /// Ported from components/NotificationBell.tsx.
+/// Upgraded: glass panel, gradient badge, bell bounce on new notification.
 class NotificationBell extends StatefulWidget {
   const NotificationBell({super.key});
 
@@ -22,12 +27,19 @@ class NotificationBell extends StatefulWidget {
   State<NotificationBell> createState() => _NotificationBellState();
 }
 
-class _NotificationBellState extends State<NotificationBell> {
+class _NotificationBellState extends State<NotificationBell>
+    with SingleTickerProviderStateMixin {
   List<AppNotification> _items = [];
   int _unread = 0;
   Timer? _reminderTimer;
   final _layerLink = LayerLink();
   OverlayEntry? _overlay;
+
+  // Bell bounce controller — uses Motion.slow for a natural ring feel
+  late final AnimationController _bellCtrl = AnimationController(
+    vsync: this,
+    duration: Motion.slow,
+  );
 
   @override
   void initState() {
@@ -43,6 +55,7 @@ class _NotificationBellState extends State<NotificationBell> {
     _reminderTimer?.cancel();
     _detachSocket();
     _overlay?.remove();
+    _bellCtrl.dispose();
     super.dispose();
   }
 
@@ -78,6 +91,8 @@ class _NotificationBellState extends State<NotificationBell> {
       _unread += 1;
     });
     toast.info(n.title);
+    // Bell bounce animation
+    _bellCtrl.forward(from: 0);
   }
 
   void _onNotificationDeleted(dynamic data) {
@@ -125,7 +140,7 @@ class _NotificationBellState extends State<NotificationBell> {
     for (final item in list) {
       if (item is! Map) continue;
       final time = DateTime.tryParse(item['time']?.toString() ?? '');
-      final offsetMin = (item['offset'] as num?)?.toInt() ?? 0;
+      final offsetMin = int.tryParse(item['offset']?.toString() ?? '') ?? 0;
       if (time == null) continue;
       final fireAt = time.subtract(Duration(minutes: offsetMin));
       if (now.isAfter(fireAt)) {
@@ -177,6 +192,33 @@ class _NotificationBellState extends State<NotificationBell> {
                   _overlay = null;
                   context.go('/notifications');
                 },
+                onTapItem: (n) {
+                  _overlay?.remove();
+                  _overlay = null;
+                  NotificationsApi.markRead(n.id);
+                  if (n.lectureId != null) {
+                    final router = GoRouter.of(context);
+                    LecturesApi.access(n.lectureId!).then((accessRes) {
+                      final l = accessRes.lecture;
+                      if (l.type == LectureType.live ||
+                          l.type == LectureType.stream) {
+                        router.go('/live/${l.id}');
+                      } else {
+                        router.go('/lectures/${l.id}');
+                      }
+                    }).catchError((_) {
+                      router.go('/lectures/${n.lectureId}');
+                    });
+                  } else {
+                    final parts = (n.body ?? '').split('|');
+                    if (parts.length > 1) {
+                      final path = parts[1].trim();
+                      if (path.startsWith('/')) {
+                        GoRouter.of(context).go(path);
+                      }
+                    }
+                  }
+                },
               ),
             ),
           ),
@@ -187,40 +229,67 @@ class _NotificationBellState extends State<NotificationBell> {
 
   @override
   Widget build(BuildContext context) {
-    return CompositedTransformTarget(
-      link: _layerLink,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          IconButton(
-            onPressed: _togglePanel,
-            icon: const Icon(Icons.notifications_none_rounded,
-                color: AppColors.ink700),
-          ),
-          if (_unread > 0)
-            Positioned(
-              right: 6,
-              top: 6,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                decoration: BoxDecoration(
-                  color: AppColors.red500,
-                  borderRadius: BorderRadius.circular(999),
+    return Semantics(
+      label: 'Notifications${_unread > 0 ? ", $_unread unread" : ""}',
+      button: true,
+      child: CompositedTransformTarget(
+        link: _layerLink,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            // Bell icon with bounce animation on new notification
+            AnimatedBuilder(
+              animation: _bellCtrl,
+              builder: (_, child) {
+                final rot = _bellCtrl.isAnimating
+                    ? 0.15 * (1 - _bellCtrl.value) *
+                        ((_bellCtrl.value * 8).toInt().isEven ? 1 : -1)
+                    : 0.0;
+                return Transform.rotate(angle: rot, child: child);
+              },
+              child: IconButton(
+                onPressed: _togglePanel,
+                icon: Icon(
+                  Icons.notifications_none_rounded,
+                  color: Theme.of(context).brightness == Brightness.dark ? Colors.white : AppColors.textPrimary,
                 ),
-                constraints:
-                    const BoxConstraints(minWidth: 16, minHeight: 16),
-                child: Text(
-                  _unread > 9 ? '9+' : '$_unread',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700),
-                ),
+                tooltip: 'Notifications',
               ),
             ),
-        ],
+
+            // Unread badge — navy/blue gradient pill with pop entrance
+            if (_unread > 0)
+              Positioned(
+                right: 6,
+                top: 6,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                  decoration: BoxDecoration(
+                    gradient: kBrandGradient,
+                    borderRadius: BorderRadius.circular(999),
+                    boxShadow: AppShadows.glow,
+                  ),
+                  constraints:
+                      const BoxConstraints(minWidth: 16, minHeight: 16),
+                  child: Text(
+                    _unread > 9 ? '9+' : '$_unread',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ).animate(key: ValueKey(_unread)).scale(
+                      begin: const Offset(0.0, 0.0),
+                      end: const Offset(1.0, 1.0),
+                      duration: 400.ms,
+                      curve: Curves.elasticOut,
+                    ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -230,100 +299,150 @@ class _NotificationPanel extends StatelessWidget {
   final List<AppNotification> items;
   final VoidCallback onMarkAll;
   final VoidCallback onSeeAll;
+  final Function(AppNotification) onTapItem;
+
   const _NotificationPanel({
     required this.items,
     required this.onMarkAll,
     required this.onSeeAll,
+    required this.onTapItem,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: 340,
-      constraints: const BoxConstraints(maxHeight: 420),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(AppRadius.lg),
-        border: Border.all(color: AppColors.line),
-        boxShadow: AppShadows.cardHover,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-            child: Row(
-              children: [
-                const Text('Notifications',
-                    style: TextStyle(
-                        fontWeight: FontWeight.w700, fontSize: 15)),
-                const Spacer(),
-                TextButton(
-                  onPressed: onMarkAll,
-                  child: const Text('Mark all read',
-                      style: TextStyle(fontSize: 12)),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final panelBg = isDark ? const Color(0xEA141B33) : Colors.white.withValues(alpha: 0.92);
+    final borderColor = isDark ? AppColors.darkLine : AppColors.line;
+    final textColor = isDark ? Colors.white : AppColors.primaryNavy;
+    final unreadColor = isDark ? const Color(0x2B2E9AD3) : AppColors.brand50.withValues(alpha: 0.6);
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(AppRadius.lg),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: Container(
+          width: math.min(360.0, MediaQuery.sizeOf(context).width - 24),
+          constraints: const BoxConstraints(maxHeight: 440),
+          decoration: BoxDecoration(
+            color: panelBg,
+            borderRadius: BorderRadius.circular(AppRadius.lg),
+            border: Border.all(color: borderColor),
+            boxShadow: AppShadows.cardHover,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // ── Header ────────────────────────────────────────────────
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                child: Row(
+                  children: [
+                    Text(
+                      'Notifications',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15,
+                        color: textColor,
+                      ),
+                    ),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: onMarkAll,
+                      style: TextButton.styleFrom(
+                        foregroundColor: AppColors.primaryBlue,
+                        textStyle: const TextStyle(fontSize: 12),
+                      ),
+                      child: const Text('Mark all read'),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-          ),
-          const Divider(height: 1, color: AppColors.line),
-          Flexible(
-            child: items.isEmpty
-                ? const Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Text('No notifications yet',
-                        style: TextStyle(color: AppColors.ink500)),
-                  )
-                : ListView.separated(
-                    shrinkWrap: true,
-                    padding: EdgeInsets.zero,
-                    itemCount: items.length > 6 ? 6 : items.length,
-                    separatorBuilder: (_, __) =>
-                        const Divider(height: 1, color: AppColors.line),
-                    itemBuilder: (context, i) {
-                      final n = items[i];
-                      return Container(
-                        color: n.isRead
-                            ? null
-                            : AppColors.brand50.withOpacity(0.6),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 16, vertical: 10),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(n.title,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 13.5)),
-                            if (n.body != null && n.body!.isNotEmpty) ...[
-                              const SizedBox(height: 2),
-                              Text(n.body!.split('|').first.trim(),
-                                  style: const TextStyle(
-                                      fontSize: 12.5,
-                                      color: AppColors.ink500)),
-                            ],
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-          ),
-          const Divider(height: 1, color: AppColors.line),
-          InkWell(
-            onTap: onSeeAll,
-            child: const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: Center(
-                child: Text('See all',
-                    style: TextStyle(
-                        color: AppColors.brand600,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 13)),
               ),
-            ),
+              Divider(height: 1, color: borderColor),
+
+              // ── List ──────────────────────────────────────────────────
+              Flexible(
+                child: items.isEmpty
+                    ? const Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          'No notifications yet',
+                          style: TextStyle(color: AppColors.ink500),
+                        ),
+                      )
+                    : ListView.separated(
+                        shrinkWrap: true,
+                        padding: EdgeInsets.zero,
+                        itemCount: items.length > 6 ? 6 : items.length,
+                        separatorBuilder: (_, __) =>
+                            Divider(height: 1, color: borderColor),
+                        itemBuilder: (context, i) {
+                          final n = items[i];
+                          return InkWell(
+                            onTap: () => onTapItem(n),
+                            child: Container(
+                              color: n.isRead ? null : unreadColor,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 16, vertical: 10),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    n.title,
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 13.5,
+                                      color: textColor,
+                                    ),
+                                  ),
+                                  if (n.body != null &&
+                                      n.body!.isNotEmpty) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      n.body!.split('|').first.trim(),
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        color: isDark ? const Color(0xFF94A3B8) : AppColors.ink500,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+
+              // ── Footer ────────────────────────────────────────────────
+              Divider(height: 1, color: borderColor),
+              InkWell(
+                onTap: onSeeAll,
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Center(
+                    child: Text(
+                      'See all',
+                      style: TextStyle(
+                        color: AppColors.primaryBlue,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
-    );
+    )
+        .animate()
+        .scale(
+          begin: const Offset(0.95, 0.95),
+          end: const Offset(1.0, 1.0),
+          duration: Motion.base,
+          curve: Motion.standard,
+        )
+        .fadeIn(duration: const Duration(milliseconds: 150));
   }
 }

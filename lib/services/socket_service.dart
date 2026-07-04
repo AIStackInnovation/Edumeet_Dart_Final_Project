@@ -15,6 +15,15 @@ io.Socket getSocket() {
         .setTransports(['websocket', 'polling'])
         .setAuth({'token': Api.token})
         .enableForceNew()
+        // Keep the socket alive longer so brief backgrounding (e.g. opening
+        // the system screen-share picker) does NOT trigger a disconnect.
+        // timeout: how long before an unresponsive connection is closed (ms)
+        // reconnectionDelay: initial wait before reconnect attempt
+        // reconnectionDelayMax: max wait between retries
+        .setTimeout(60000)
+        .setReconnectionDelay(1000)
+        .setReconnectionDelayMax(5000)
+        .enableReconnection()
         .build(),
   );
   return _socket!;

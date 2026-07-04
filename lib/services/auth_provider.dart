@@ -25,9 +25,18 @@ class AuthProvider extends ChangeNotifier {
       _user = User.fromJson(asMap(res['user']));
       getSocket();
       refreshSocketAuth();
+    } on ApiError catch (e) {
+      // Only clear the saved token when the server explicitly rejects it
+      // (401 Unauthorized / 403 Forbidden). Network errors (e.g. no internet,
+      // ngrok tunnel down) must NOT log the user out — they can retry later.
+      if (e.status == 401 || e.status == 403) {
+        await Api.setToken(null);
+        _user = null;
+      }
+      // On any other error (network, 5xx, etc.) keep the token and stay logged
+      // in so the user isn't forced to re-enter credentials every app restart.
     } catch (_) {
-      await Api.setToken(null);
-      _user = null;
+      // Non-ApiError (e.g. SocketException / FormatException) — keep token.
     }
     _loading = false;
     notifyListeners();
@@ -65,5 +74,33 @@ class AuthProvider extends ChangeNotifier {
     disconnectSocket();
     _user = null;
     notifyListeners();
+  }
+
+  void updateAvatar(String url) {
+    if (_user != null) {
+      _user = User(
+        id: _user!.id,
+        name: _user!.name,
+        email: _user!.email,
+        role: _user!.role,
+        avatarColor: _user!.avatarColor,
+        avatarUrl: url,
+      );
+      notifyListeners();
+    }
+  }
+
+  void updateUserName(String name) {
+    if (_user != null) {
+      _user = User(
+        id: _user!.id,
+        name: name,
+        email: _user!.email,
+        role: _user!.role,
+        avatarColor: _user!.avatarColor,
+        avatarUrl: _user!.avatarUrl,
+      );
+      notifyListeners();
+    }
   }
 }

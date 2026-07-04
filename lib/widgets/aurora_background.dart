@@ -2,59 +2,96 @@ import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 
 import '../theme/app_theme.dart';
+import 'particle_background.dart';
 
-/// Decorative aurora blobs used behind the landing & auth screens
-/// (the `.gradient-bg` / floating blob effect from styles.css).
+/// Morphing mesh-gradient blobs — g1/g2/g3 gradients, slow drift.
+/// Layer order: Canvas -> Mesh Blobs -> ParticleBackground -> Child.
 class AuroraBackground extends StatelessWidget {
   final Widget child;
   const AuroraBackground({super.key, required this.child});
 
   @override
   Widget build(BuildContext context) {
+    final reducedMotion = MediaQuery.of(context).disableAnimations;
+
     return Stack(
       children: [
-        Positioned.fill(child: Container(color: AppColors.canvas)),
-        Positioned(
-          top: -80,
-          left: -60,
-          child: _Blob(color: AppColors.brand400.withOpacity(0.35), size: 280)
-              .animate(onPlay: (c) => c.repeat(reverse: true))
-              .moveY(begin: 0, end: 30, duration: 4.seconds),
+        // ── 1. Canvas scaffold color ──────────────────────────────────────────
+        Positioned.fill(
+          child: Container(
+            color: Theme.of(context).scaffoldBackgroundColor,
+          ),
         ),
-        Positioned(
-          top: 120,
-          right: -70,
-          child: _Blob(color: AppColors.purple500.withOpacity(0.28), size: 320)
-              .animate(onPlay: (c) => c.repeat(reverse: true))
-              .moveY(begin: 0, end: -36, duration: 5.seconds),
+
+        // ── 2. Mesh Blobs (g1, g2, g3 radial gradient feel) ───────────────────
+        IgnorePointer(
+          child: RepaintBoundary(
+            child: Stack(
+              children: [
+                // Blob 1 (g1 feel: Primary/Secondary)
+                Positioned(
+                  top: -150,
+                  left: -100,
+                  child: Container(
+                    width: 500,
+                    height: 500,
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                        colors: [Color(0x2B6366F1), Colors.transparent],
+                      ),
+                    ),
+                  ).animate(onPlay: (c) => reducedMotion ? null : c.repeat(reverse: true))
+                   .moveX(begin: 0, end: 50, duration: 10.seconds, curve: Curves.easeInOut)
+                   .moveY(begin: 0, end: 30, duration: 12.seconds, curve: Curves.easeInOut),
+                ),
+
+                // Blob 2 (g2 feel: Secondary/Accent)
+                Positioned(
+                  top: 100,
+                  right: -150,
+                  child: Container(
+                    width: 600,
+                    height: 600,
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                        colors: [Color(0x22EC4899), Colors.transparent],
+                      ),
+                    ),
+                  ).animate(onPlay: (c) => reducedMotion ? null : c.repeat(reverse: true))
+                   .moveX(begin: 0, end: -60, duration: 11.seconds, curve: Curves.easeInOut)
+                   .moveY(begin: 0, end: -40, duration: 13.seconds, curve: Curves.easeInOut),
+                ),
+
+                // Blob 3 (g3 feel: Cyan/Indigo)
+                Positioned(
+                  bottom: -200,
+                  left: 50,
+                  child: Container(
+                    width: 550,
+                    height: 550,
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                        colors: [Color(0x2B00D4FF), Colors.transparent],
+                      ),
+                    ),
+                  ).animate(onPlay: (c) => reducedMotion ? null : c.repeat(reverse: true))
+                   .scale(begin: const Offset(0.85, 0.85), end: const Offset(1.15, 1.15), duration: 15.seconds, curve: Curves.easeInOut),
+                ),
+              ],
+            ),
+          ),
         ),
-        Positioned(
-          bottom: -90,
-          left: 40,
-          child: _Blob(color: AppColors.violet500.withOpacity(0.25), size: 300)
-              .animate(onPlay: (c) => c.repeat(reverse: true))
-              .moveY(begin: 0, end: 24, duration: 6.seconds),
+
+        // ── 3. Particle layer + Child Content ───────────────────────────────
+        Positioned.fill(
+          child: ParticleBackground(
+            child: child,
+          ),
         ),
-        Positioned.fill(child: child),
       ],
-    );
-  }
-}
-
-class _Blob extends StatelessWidget {
-  final Color color;
-  final double size;
-  const _Blob({required this.color, required this.size});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        gradient: RadialGradient(colors: [color, color.withOpacity(0)]),
-      ),
     );
   }
 }

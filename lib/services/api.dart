@@ -21,6 +21,7 @@ class ApiError implements Exception {
 class Api {
   static const String tokenKey = 'edumeet_token';
   static String? _token;
+  static void Function(String courseId)? onSubscriptionExpired;
 
   static Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
@@ -40,7 +41,11 @@ class Api {
   }
 
   static Map<String, String> _headers() {
-    final headers = <String, String>{'Content-Type': 'application/json'};
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      // Required for ngrok tunnels — skips the browser warning interstitial page
+      'ngrok-skip-browser-warning': 'true',
+    };
     if (_token != null && _token!.isNotEmpty) {
       headers['Authorization'] = 'Bearer $_token';
     }
@@ -89,8 +94,15 @@ class Api {
 
     if (status >= 400) {
       String message = 'Request failed ($status)';
+      String? code;
+      String? courseId;
       if (data is Map) {
         message = (data['error'] ?? data['message'] ?? message).toString();
+        code = data['code']?.toString();
+        courseId = data['courseId']?.toString();
+      }
+      if (code == 'SUBSCRIPTION_EXPIRED' && courseId != null) {
+        onSubscriptionExpired?.call(courseId);
       }
       throw ApiError(message, status);
     }

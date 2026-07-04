@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 
 import '../theme/app_theme.dart';
+import '../theme/motion.dart';
 
-/// Labeled text field — ported from components/ui/Input.tsx.
-class AppInput extends StatelessWidget {
+/// Labeled text field with animated focus border + error shake.
+class AppInput extends StatefulWidget {
   final String? label;
   final String? hint;
   final String? errorText;
@@ -36,40 +38,127 @@ class AppInput extends StatelessWidget {
   });
 
   @override
+  State<AppInput> createState() => _AppInputState();
+}
+
+class _AppInputState extends State<AppInput> {
+  final FocusNode _focus = FocusNode();
+  bool _focused = false;
+  String? _prevError;
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(_onFocusChange);
+  }
+
+  void _onFocusChange() {
+    setState(() => _focused = _focus.hasFocus);
+  }
+
+  @override
+  void dispose() {
+    _focus.removeListener(_onFocusChange);
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (label != null) ...[
-          Text(
-            label!,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: AppColors.ink700,
-            ),
+    final hasError = widget.errorText != null && widget.errorText!.isNotEmpty;
+    final errorChanged = hasError && widget.errorText != _prevError;
+    if (errorChanged) _prevError = widget.errorText;
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    Widget field = AnimatedContainer(
+      duration: 150.ms,
+      curve: Curves.easeInOut,
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkSurface : const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(
+          color: hasError
+              ? AppColors.error
+              : (_focused ? AppColors.primary : (isDark ? AppColors.darkBorder : AppColors.border)),
+          width: _focused || hasError ? 2.0 : 1.0,
+        ),
+        boxShadow: _focused && !hasError
+            ? [
+                BoxShadow(
+                  color: AppColors.primary.withOpacity(0.08),
+                  blurRadius: 8,
+                  spreadRadius: 1,
+                )
+              ]
+            : hasError
+                ? [
+                    BoxShadow(
+                      color: AppColors.error.withOpacity(0.08),
+                      blurRadius: 8,
+                      spreadRadius: 1,
+                    )
+                  ]
+                : null,
+      ),
+      child: TextFormField(
+        focusNode: _focus,
+        controller: widget.controller,
+        initialValue: widget.controller == null ? widget.initialValue : null,
+        obscureText: widget.obscureText,
+        keyboardType: widget.keyboardType,
+        onChanged: widget.onChanged,
+        onFieldSubmitted: widget.onSubmitted,
+        maxLines: widget.obscureText ? 1 : widget.maxLines,
+        enabled: widget.enabled,
+        style: TextStyle(
+          fontSize: 14.5,
+          color: isDark ? Colors.white : AppColors.textPrimary,
+          fontWeight: FontWeight.w400,
+        ),
+        decoration: InputDecoration(
+          labelText: widget.label,
+          hintText: widget.hint,
+          errorText: widget.errorText,
+          errorStyle: const TextStyle(color: AppColors.error, fontSize: 12),
+          prefixIcon: widget.prefix,
+          suffixIcon: widget.suffix,
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          errorBorder: InputBorder.none,
+          focusedErrorBorder: InputBorder.none,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          hintStyle: TextStyle(color: isDark ? AppColors.darkTextSecondary : AppColors.textSecondary),
+          labelStyle: TextStyle(
+            color: _focused
+                ? AppColors.primary
+                : hasError
+                    ? AppColors.error
+                    : (isDark ? AppColors.darkTextSecondary : AppColors.textSecondary),
           ),
-          const SizedBox(height: 6),
-        ],
-        TextFormField(
-          controller: controller,
-          initialValue: controller == null ? initialValue : null,
-          obscureText: obscureText,
-          keyboardType: keyboardType,
-          onChanged: onChanged,
-          onFieldSubmitted: onSubmitted,
-          maxLines: obscureText ? 1 : maxLines,
-          enabled: enabled,
-          style: const TextStyle(fontSize: 14.5, color: AppColors.ink900),
-          decoration: InputDecoration(
-            hintText: hint,
-            errorText: errorText,
-            prefixIcon: prefix,
-            suffixIcon: suffix,
-            hintStyle: const TextStyle(color: AppColors.ink400),
+          floatingLabelStyle: TextStyle(
+            color: _focused
+                ? AppColors.primary
+                : hasError
+                    ? AppColors.error
+                    : (isDark ? Colors.white : AppColors.textPrimary),
+            fontWeight: FontWeight.w600,
           ),
         ),
-      ],
+      ),
     );
+
+    if (errorChanged && !Motion.reduceMotion(context)) {
+      field = field
+          .animate()
+          .shake(
+            hz: 4,
+            duration: Motion.slow,
+            offset: const Offset(6, 0),
+          );
+    }
+
+    return field;
   }
 }
