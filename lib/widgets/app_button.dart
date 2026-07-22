@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import '../services/sound_service.dart';
 
 import '../theme/app_theme.dart';
 import '../theme/motion.dart';
 import 'spinner.dart';
 
-enum ButtonVariant { primary, secondary, danger, ghost }
+enum ButtonVariant { primary, secondary, danger, ghost, confirm, cancel }
 
 enum ButtonSize { sm, md, lg }
 
@@ -113,7 +114,36 @@ class _AppButtonState extends State<AppButton> with SingleTickerProviderStateMix
         fg = Colors.white;
         shadow = disabled ? null : AppShadows.card;
         break;
+
+      // ── NEW: Confirm — green filled (Publish, Submit, Save, Create) ─────────
+      case ButtonVariant.confirm:
+        const confirmGreen = Color(0xFF16A34A);
+        const confirmHover = Color(0xFF15803D);
+        bg = _hover && !disabled ? confirmHover : confirmGreen;
+        fg = Colors.white;
+        shadow = disabled ? null : [
+          const BoxShadow(
+            color: Color(0x3016A34A),
+            blurRadius: 10,
+            offset: Offset(0, 4),
+          ),
+        ];
+        break;
+
+      // ── NEW: Cancel — red outlined (Cancel, Back w/ loss warning) ──────────
+      case ButtonVariant.cancel:
+        const cancelRed = Color(0xFFDC2626);
+        bg = _hover && !disabled
+            ? cancelRed.withOpacity(0.06)
+            : Colors.transparent;
+        fg = cancelRed;
+        border = Border.all(
+          color: _hover && !disabled ? cancelRed : cancelRed.withOpacity(0.7),
+          width: 1.5,
+        );
+        break;
     }
+
 
     // ── Content ──────────────────────────────────────────────────────────────
     Widget content = Row(
@@ -164,7 +194,12 @@ class _AppButtonState extends State<AppButton> with SingleTickerProviderStateMix
             onTapDown: (_) => setState(() => _pressed = true),
             onTapUp: (_) => setState(() => _pressed = false),
             onTapCancel: () => setState(() => _pressed = false),
-            onTap: disabled ? null : widget.onPressed,
+            onTap: disabled
+                ? null
+                : () {
+                    SoundService.playClick();
+                    widget.onPressed?.call();
+                  },
             child: AnimatedScale(
               scale: scale,
               duration: 150.ms,

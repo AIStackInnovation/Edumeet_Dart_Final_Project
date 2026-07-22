@@ -22,6 +22,7 @@ class Api {
   static const String tokenKey = 'edumeet_token';
   static String? _token;
   static void Function(String courseId)? onSubscriptionExpired;
+  static void Function()? onUnauthenticated;
 
   static Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
@@ -80,6 +81,10 @@ class Api {
     }
 
     final status = res.statusCode;
+    if (status == 401) {
+      await setToken(null);
+      onUnauthenticated?.call();
+    }
     if (status == 204 || res.body.isEmpty) {
       if (status >= 400) throw ApiError('Request failed', status);
       return null;

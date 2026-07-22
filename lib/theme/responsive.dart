@@ -127,7 +127,7 @@ int gridColumns(double availableWidth) {
 /// Clamp a card width so it fills mobile but is bounded on larger screens.
 double cardMaxWidth(BuildContext context) {
   final screenW = MediaQuery.sizeOf(context).width;
-  return math.min(kCardMaxWidth, screenW - 48);
+  return math.max(0.0, math.min(kCardMaxWidth, screenW - 48));
 }
 
 /// Responsive heading font size.

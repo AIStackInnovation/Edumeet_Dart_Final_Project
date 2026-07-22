@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
 
 import '../models/models.dart';
@@ -7,10 +6,12 @@ import '../services/courses_api.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../widgets/aurora_background.dart';
-import '../widgets/glass_card.dart';
 import '../widgets/navbar.dart';
 import '../widgets/spinner.dart';
 import '../widgets/toast.dart';
+
+import 'package:provider/provider.dart';
+import '../services/notifications_provider.dart';
 
 /// Full notifications list — ListView body directly, overflow-safe.
 class NotificationsPage extends StatefulWidget {
@@ -21,161 +22,182 @@ class NotificationsPage extends StatefulWidget {
 }
 
 class _NotificationsPageState extends State<NotificationsPage> {
-  List<AppNotification> _items = [];
-  bool _loading = true;
-
   @override
   void initState() {
     super.initState();
-    _fetch();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      context.read<NotificationsProvider>().fetch();
+    });
   }
 
-  Future<void> _fetch() async {
-    try {
-      final res = await NotificationsApi.list();
-      if (!mounted) return;
-      setState(() {
-        _items = res.notifications;
-        _loading = false;
+  void _handleNavigation(BuildContext context, AppNotification n) {
+    if (n.lectureId != null) {
+      final router = GoRouter.of(context);
+      LecturesApi.access(n.lectureId!).then((accessRes) {
+        final l = accessRes.lecture;
+        if (l.type == LectureType.live ||
+            l.type == LectureType.stream) {
+          router.push('/live/${l.id}');
+        } else {
+          router.push('/lectures/${l.id}');
+        }
+      }).catchError((_) {
+        router.push('/lectures/${n.lectureId}');
       });
-    } catch (_) {
-      if (mounted) setState(() => _loading = false);
+    } else {
+      final parts = (n.body ?? '').split('|');
+      if (parts.length > 1) {
+        final path = parts[1].trim();
+        if (path.startsWith('/')) {
+          GoRouter.of(context).push(path);
+        }
+      }
     }
-  }
-
-  Future<void> _markRead(AppNotification n) async {
-    if (n.isRead) return;
-    try {
-      await NotificationsApi.markRead(n.id);
-      await _fetch();
-    } catch (_) {}
-  }
-
-  Future<void> _markAll() async {
-    try {
-      await NotificationsApi.markAllRead();
-      await _fetch();
-    } catch (_) {}
-  }
-
-  Future<void> _clear() async {
-    try {
-      await NotificationsApi.clear();
-      if (!mounted) return;
-      setState(() => _items = []);
-      toast.success('Notifications cleared');
-    } catch (_) {}
   }
 
   @override
   Widget build(BuildContext context) {
     final pad = responsivePadding(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final provider = context.watch<NotificationsProvider>();
+    final newItems = provider.items.where((e) => !e.isRead).toList();
+    final earlierItems = provider.items.where((e) => e.isRead).toList();
 
-    return AppScaffold(
-      body: AuroraBackground(
-        child: _loading
-            ? const Center(child: Spinner(size: 32))
-            : Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 800),
-                  child: ListView.builder(
-                    padding: pad,
-                    itemCount: _items.isEmpty ? 2 : _items.length + 1,
-                    itemBuilder: (context, index) {
-                      if (index == 0) {
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: 16.0),
-                          child: Row(
-                            children: [
-                              const Expanded(
-                                child: Text(
-                                  'Notifications',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 24,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
-                              TextButton(
-                                onPressed: _markAll,
-                                child: const Text('Mark read', style: TextStyle(fontSize: 12)),
-                              ),
-                              const SizedBox(width: 8),
-                              TextButton(
-                                onPressed: _clear,
-                                style: TextButton.styleFrom(foregroundColor: AppColors.error),
-                                child: const Text('Clear all', style: TextStyle(fontSize: 12)),
-                              ),
-                            ],
-                          ),
-                        );
-                      }
+    final listWidgets = <Widget>[];
 
-                      if (_items.isEmpty) {
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 64),
-                          child: Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.notifications_off_outlined,
-                                  size: 48,
-                                  color: isDark ? AppColors.darkTextSecondary : AppColors.textSecondary,
-                                ),
-                                const SizedBox(height: 12),
-                                const Text(
-                                  'No notifications yet',
-                                  style: TextStyle(fontSize: 16),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      }
-
-                      final n = _items[index - 1];
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: _NotificationTile(
-                          notification: n,
-                          onTap: () {
-                            _markRead(n);
-                            if (n.lectureId != null) {
-                              final router = GoRouter.of(context);
-                              LecturesApi.access(n.lectureId!)
-                                  .then((accessRes) {
-                                final l = accessRes.lecture;
-                                if (l.type == LectureType.live ||
-                                    l.type == LectureType.stream) {
-                                  router.go('/live/${l.id}');
-                                } else {
-                                  router.go('/lectures/${l.id}');
-                                }
-                              }).catchError((_) {
-                                router.go('/lectures/${n.lectureId}');
-                              });
-                            } else {
-                              final parts = (n.body ?? '').split('|');
-                              if (parts.length > 1) {
-                                final path = parts[1].trim();
-                                if (path.startsWith('/')) {
-                                  context.go(path);
-                                }
-                              }
-                            }
-                          },
-                        )
-                            .animate(delay: Duration(milliseconds: 30 * (index - 1)))
-                            .fadeIn(duration: 350.ms)
-                            .slideY(begin: 0.08, end: 0, curve: Curves.easeOutCubic),
-                      );
-                    },
-                  ),
+    // Compact 72px header
+    listWidgets.add(
+      Container(
+        height: 72,
+        decoration: BoxDecoration(gradient: kBrandGradient),
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            const Icon(Icons.notifications_rounded,
+                color: Colors.white70, size: 20),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text(
+                'Notifications',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
                 ),
               ),
+            ),
+            TextButton(
+              onPressed: provider.markAllRead,
+              style: TextButton.styleFrom(foregroundColor: Colors.white70),
+              child: const Text('Mark all read', style: TextStyle(fontSize: 12)),
+            ),
+            TextButton(
+              onPressed: provider.clear,
+              style: TextButton.styleFrom(foregroundColor: Colors.white38),
+              child: const Text('Clear all', style: TextStyle(fontSize: 12)),
+            ),
+          ],
+        ),
+      ),
+    );
+    listWidgets.add(const SizedBox(height: 16));
+
+    if (provider.isLoading && provider.items.isEmpty) {
+      listWidgets.add(
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 64),
+          child: Center(child: Spinner(size: 32)),
+        ),
+      );
+    } else if (provider.items.isEmpty) {
+      listWidgets.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 64),
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.notifications_off_outlined,
+                  size: 48,
+                  color: isDark ? AppColors.darkTextSecondary : AppColors.textSecondary,
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'No notifications yet',
+                  style: TextStyle(fontSize: 16),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    } else {
+      if (newItems.isNotEmpty) {
+        listWidgets.add(
+          const Padding(
+            padding: EdgeInsets.only(bottom: 10, top: 6),
+            child: Text(
+              'New',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: AppColors.primary),
+            ),
+          ),
+        );
+        for (var i = 0; i < newItems.length; i++) {
+          final n = newItems[i];
+          listWidgets.add(
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: _NotificationTile(
+                notification: n,
+                onTap: () {
+                  provider.markRead(n.id);
+                  _handleNavigation(context, n);
+                },
+              ),
+            ),
+          );
+        }
+      }
+
+      if (earlierItems.isNotEmpty) {
+        listWidgets.add(
+          const Padding(
+            padding: EdgeInsets.only(bottom: 10, top: 14),
+            child: Text(
+              'Earlier',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: AppColors.textSecondary),
+            ),
+          ),
+        );
+        for (var i = 0; i < earlierItems.length; i++) {
+          final n = earlierItems[i];
+          listWidgets.add(
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: _NotificationTile(
+                notification: n,
+                onTap: () {
+                  _handleNavigation(context, n);
+                },
+              ),
+            ),
+          );
+        }
+      }
+    }
+
+    return SafeArea(
+      child: RefreshIndicator(
+        onRefresh: provider.fetch,
+        child: ListView.builder(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          itemCount: listWidgets.length,
+          itemBuilder: (context, index) {
+            return listWidgets[index];
+          },
+        ),
       ),
     );
   }
@@ -201,38 +223,38 @@ class _NotificationTile extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(AppRadius.lg),
         child: Container(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10), // Compact padding
           decoration: BoxDecoration(
             color: n.isRead
-                ? (isDark ? AppColors.darkSurface : AppColors.surface)
-                : (isDark ? AppColors.darkSurface.withOpacity(0.8) : AppColors.brand50.withOpacity(0.6)),
+                ? AppColors.surfaceOf(context)
+                : (isDark ? AppColors.darkSurface.withAlpha(200) : AppColors.brand50.withAlpha(150)),
             borderRadius: BorderRadius.circular(AppRadius.lg),
             border: Border.all(
               color: n.isRead
-                  ? (isDark ? AppColors.darkBorder : AppColors.border)
-                  : AppColors.primary.withOpacity(0.3),
+                  ? AppColors.borderOf(context)
+                  : AppColors.primary.withAlpha(80),
             ),
             boxShadow: AppShadows.card,
           ),
           child: Row(
             children: [
               Container(
-                width: 40,
-                height: 40,
+                width: 36,
+                height: 36,
                 decoration: BoxDecoration(
                   gradient: n.isRead ? null : kBrandGradient,
-                  color: n.isRead ? (isDark ? AppColors.darkBorder : const Color(0xFFF1F5F9)) : null,
-                  borderRadius: BorderRadius.circular(12),
+                  color: n.isRead ? AppColors.borderOf(context) : null,
+                  borderRadius: BorderRadius.circular(10),
                 ),
                 child: Icon(
                   Icons.notifications_rounded,
                   color: n.isRead
-                      ? (isDark ? AppColors.darkTextSecondary : AppColors.textSecondary)
+                      ? AppColors.secondaryTextOf(context)
                       : Colors.white,
-                  size: 20,
+                  size: 18,
                 ),
               ),
-              const SizedBox(width: 14),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -241,19 +263,19 @@ class _NotificationTile extends StatelessWidget {
                       n.title,
                       style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        fontSize: 14.5,
+                        fontSize: 13.5,
                         color: n.isRead
-                            ? (isDark ? AppColors.darkTextPrimary : AppColors.textPrimary)
+                            ? AppColors.primaryTextOf(context)
                             : AppColors.primary,
                       ),
                     ),
                     if (body.isNotEmpty) ...[
-                      const SizedBox(height: 3),
+                      const SizedBox(height: 2),
                       Text(
                         body,
                         style: TextStyle(
-                          fontSize: 13,
-                          color: isDark ? AppColors.darkTextSecondary : AppColors.textSecondary,
+                          fontSize: 12,
+                          color: AppColors.secondaryTextOf(context),
                         ),
                       ),
                     ],

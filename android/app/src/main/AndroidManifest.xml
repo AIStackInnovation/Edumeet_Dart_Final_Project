@@ -24,10 +24,14 @@
         android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
 
+    <!-- Impeller (Flutter's rendering backend) is intentionally LEFT ON (the default).
+         The io.flutter.embedding.android.EnableImpeller=false opt-out was NEVER added here
+         because flutter_webrtc video rendering works correctly with Impeller on Flutter 3.22+.
+         Do NOT add the opt-out: it is deprecated and will be removed in a future Flutter release. -->
     <application
         android:label="edumeet"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/launcher_icon"
         android:enableOnBackInvokedCallback="true"
         android:largeHeap="true">
         <activity
@@ -69,7 +73,7 @@
             android:name=".MeetingService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="microphone|camera|mediaProjection" />
+            android:foregroundServiceType="microphone|camera" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

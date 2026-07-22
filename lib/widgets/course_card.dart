@@ -1,16 +1,17 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:provider/provider.dart';
 
 import '../models/models.dart';
 import '../services/courses_api.dart';
+import '../services/auth_provider.dart';
 import '../theme/app_theme.dart';
 import '../theme/edu_icons.dart';
-import '../theme/motion.dart';
 import 'avatar.dart';
 import 'badge.dart';
 import 'glass_card.dart';
-import 'shared_widgets.dart' hide AppBadge, BadgeTone;
+import 'shared_widgets.dart' hide AppBadge;
 
 /// Premium animated course card with glassmorphism + hover 3D tilt.
 class CourseCard extends StatefulWidget {
@@ -82,14 +83,15 @@ class _CourseCardState extends State<CourseCard> {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
                           children: [
                             AppBadge(
                               c.category,
                               tone: BadgeTone.brand,
                               icon: eduIconForCategory(c.category),
                             ),
-                            const SizedBox(width: 8),
                             if (c.level.isNotEmpty)
                               AppBadge(
                                 c.level,
@@ -164,6 +166,14 @@ class _CourseCardState extends State<CourseCard> {
                             ),
                             Row(
                               children: [
+                                if (!Provider.of<AuthProvider>(context, listen: false).isAuthenticated) ...[
+                                  const Icon(
+                                    Icons.lock_outline_rounded,
+                                    size: 16,
+                                    color: Colors.grey,
+                                  ),
+                                  const SizedBox(width: 6),
+                                ],
                                 const Icon(
                                   Icons.play_circle_outline,
                                   size: 16,
@@ -235,7 +245,7 @@ class _Thumbnail extends StatelessWidget {
                   begin: Alignment.bottomCenter,
                   end: Alignment.topCenter,
                   colors: [
-                    Colors.black.withOpacity(0.35),
+                    Colors.black.withValues(alpha: 0.35),
                     Colors.transparent,
                   ],
                 ),

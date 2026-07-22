@@ -35,10 +35,12 @@ class LectureAccess {
   final bool allowed;
   final bool isHost;
   final Lecture lecture;
+  final int watchedSeconds;
   LectureAccess({
     required this.allowed,
     required this.isHost,
     required this.lecture,
+    required this.watchedSeconds,
   });
 }
 
@@ -116,6 +118,16 @@ class CoursesApi {
     final lectureMap = res.containsKey('lecture') ? asMap(res['lecture']) : res;
     return Lecture.fromJson(lectureMap);
   }
+
+  static Future<Map<String, dynamic>> getTeacherOverview() async {
+    final res = await Api.get('/users/teacher/overview');
+    return asMap(res);
+  }
+
+  static Future<List<dynamic>> getTeacherStudents() async {
+    final res = await Api.get('/users/teacher/students');
+    return asList(asMap(res)['students']);
+  }
 }
 
 class LecturesApi {
@@ -140,8 +152,15 @@ class LecturesApi {
       allowed: res['allowed'] == true,
       isHost: res['isHost'] == true,
       lecture: Lecture.fromJson(asMap(res['lecture'])),
+      watchedSeconds: int.tryParse(res['watchedSeconds']?.toString() ?? '') ?? 0,
     );
   }
+
+  static Future<void> reportProgress(String id, int watchedSeconds, int durationSeconds) =>
+      Api.post('/lectures/$id/progress', {
+        'watchedSeconds': watchedSeconds,
+        'durationSeconds': durationSeconds,
+      });
 }
 
 class EnrollmentsApi {

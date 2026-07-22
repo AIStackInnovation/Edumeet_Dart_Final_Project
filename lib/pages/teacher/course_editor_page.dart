@@ -9,6 +9,7 @@ import 'package:intl/intl.dart';
 
 import '../../models/models.dart';
 import '../../services/cloudinary_upload.dart';
+import '../../services/upload_limits.dart';
 import '../../services/courses_api.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/app_button.dart';
@@ -201,18 +202,32 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
   Future<void> _uploadThumbnail() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.image,
-      withData: true,
+      withData: false, // stream from path on mobile
     );
     if (result == null || result.files.isEmpty) return;
     final file = result.files.first;
-    if (file.bytes == null) return;
     setState(() => _uploadingThumb = true);
     try {
-      final url = await uploadToCloudinary(
-        bytes: file.bytes!,
-        filename: file.name,
-        video: false,
-      );
+      // Validate image size (10 MB free plan limit)
+      final fileSize = file.size;
+      if (fileSize > kMaxImageBytes) {
+        toast.error(fileTooLargeMessage(fileSize));
+        return;
+      }
+      final String url;
+      if (file.path != null) {
+        url = await uploadFileToCloudinary(
+          filePath: file.path!,
+          filename: file.name,
+        );
+      } else if (file.bytes != null) {
+        url = await uploadBytesToCloudinary(
+          bytes: file.bytes!,
+          filename: file.name,
+        );
+      } else {
+        throw Exception('Could not read file.');
+      }
       if (!mounted) return;
       setState(() => _thumbnail.text = url);
       toast.success('Thumbnail uploaded');
@@ -224,26 +239,11 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
   }
 
   Future<void> _addOrEditLecture([Lecture? existing]) async {
-    final isMobile = MediaQuery.sizeOf(context).width < 600;
-    final changed = isMobile
-        ? await showModalBottomSheet<dynamic>(
-            context: context,
-            isScrollControlled: true,
-            backgroundColor: Colors.transparent,
-            builder: (_) => _LectureDialog(
-              courseId: widget.courseId,
-              lecture: existing,
-              nextOrderIndex: _course?.lectures.length ?? 0,
-            ),
-          )
-        : await showDialog<dynamic>(
-            context: context,
-            builder: (_) => _LectureDialog(
-              courseId: widget.courseId,
-              lecture: existing,
-              nextOrderIndex: _course?.lectures.length ?? 0,
-            ),
-          );
+    final extra = {
+      'lecture': existing,
+      'nextOrderIndex': _course?.lectures.length ?? 0,
+    };
+    final changed = await context.push<dynamic>('/teach/courses/${widget.courseId}/lectures/new', extra: extra);
     if (changed == null) return;
     // If a brand-new live/stream was created with "Go Live Now", redirect host
     if (changed is Lecture &&
@@ -316,10 +316,10 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return const AppScaffold(body: Center(child: Spinner(size: 32)));
+      return const Scaffold(body: Center(child: Spinner(size: 32)));
     }
     if (_course == null) {
-      return const AppScaffold(body: Center(child: Text('Course not found.')));
+      return const Scaffold(body: Center(child: Text('Course not found.')));
     }
     final interactive = _course!.lectures.where((l) => l.type == LectureType.live).toList()
       ..sort((a, b) {
@@ -347,7 +347,78 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
       });
     final lectures = _course!.lectures;
 
-    return AppScaffold(
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Scaffold(
+      backgroundColor: isDark ? AppColors.darkBackground : AppColors.background,
+      appBar: AppBar(
+        backgroundColor: isDark ? AppColors.darkSurface : AppColors.surface,
+        foregroundColor: isDark ? Colors.white : AppColors.textPrimary,
+        elevation: 0.5,
+        leading: IconButton(
+          onPressed: () {
+            if (_showingEdit) {
+              setState(() => _showingEdit = false);
+            } else if (Navigator.canPop(context)) {
+              context.pop();
+            } else {
+              context.go('/teach');
+            }
+          },
+          icon: const Icon(Icons.arrow_back),
+        ),
+        title: GestureDetector(
+          onLongPress: () {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  _course!.title,
+                  style: GoogleFonts.inter(fontSize: 14),
+                ),
+                duration: const Duration(seconds: 3),
+                behavior: SnackBarBehavior.floating,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            );
+          },
+          child: Text(
+            _showingEdit
+                ? 'Edit course'
+                : (_course!.title.isEmpty
+                    ? 'Course'
+                    : _course!.title),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: GoogleFonts.poppins(
+              fontWeight: FontWeight.w800,
+              fontSize: 18,
+            ),
+          ),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Plans & Pricing',
+            onPressed: () => context.push('/courses/${widget.courseId}/plans'),
+            icon: const Icon(Icons.payments_outlined, color: AppColors.primary),
+          ),
+          IconButton(
+            tooltip: 'Subscribers & Revenue',
+            onPressed: () => context.push('/courses/${widget.courseId}/subscriptions'),
+            icon: const Icon(Icons.analytics_outlined, color: Color(0xFF10B981)),
+          ),
+          if (!_showingEdit)
+            IconButton(
+              tooltip: 'Edit course details',
+              onPressed: () => setState(() => _showingEdit = true),
+              icon: const Icon(Icons.edit_outlined, color: AppColors.ink500),
+            ),
+          if (_showingEdit)
+            IconButton(
+              tooltip: 'Delete course',
+              onPressed: _deleteCourse,
+              icon: const Icon(Icons.delete_outline, color: AppColors.red500),
+            ),
+        ],
+      ),
       body: AuroraBackground(
         child: SingleChildScrollView(
         child: Center(
@@ -358,53 +429,75 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // ── Header row ──────────────────────────────────────────
-                  Row(
-                    children: [
-                      IconButton(
-                        onPressed: () {
-                          if (_showingEdit) {
-                            setState(() => _showingEdit = false);
-                          } else if (Navigator.canPop(context)) {
-                            context.pop();
-                          } else {
-                            context.go('/teach');
-                          }
-                        },
-                        icon: const Icon(Icons.arrow_back),
+
+                  // ── Course header band (full name, always readable) ───────
+                  if (!_showingEdit) ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      margin: const EdgeInsets.only(bottom: 20),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? AppColors.darkSurface.withOpacity(0.85)
+                            : Colors.white.withOpacity(0.9),
+                        borderRadius: BorderRadius.circular(AppRadius.lg),
+                        border: Border.all(
+                          color: isDark ? AppColors.darkBorder : AppColors.border,
+                        ),
+                        boxShadow: AppShadows.card,
                       ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          _showingEdit
-                              ? 'Edit course'
-                              : (_course!.title.isEmpty
-                                  ? 'Course'
-                                  : _course!.title),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 22, fontWeight: FontWeight.w800),
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _course!.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.plusJakartaSans(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 20,
+                              color: AppColors.primaryTextOf(context),
+                              height: 1.25,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              _MetaChip(
+                                icon: Icons.people_outline_rounded,
+                                label: '${_course!.count?.enrollments ?? _course!.students.length} students',
+                              ),
+                              _MetaChip(
+                                icon: Icons.play_lesson_outlined,
+                                label: '${_course!.lectures.length} lectures',
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: _course!.isPublished
+                                      ? const Color(0xFF16A34A).withOpacity(0.12)
+                                      : AppColors.warningOf(context).withOpacity(0.12),
+                                  borderRadius: BorderRadius.circular(20),
+                                ),
+                                child: Text(
+                                  _course!.isPublished ? 'Published' : 'Draft',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: _course!.isPublished
+                                        ? const Color(0xFF16A34A)
+                                        : AppColors.warningOf(context),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
-                      // Pencil icon → toggle edit panel
-                      if (!_showingEdit)
-                        IconButton(
-                          tooltip: 'Edit course details',
-                          onPressed: () => setState(() => _showingEdit = true),
-                          icon: const Icon(Icons.edit_outlined,
-                              color: AppColors.ink500),
-                        ),
-                      if (_showingEdit)
-                        IconButton(
-                          tooltip: 'Delete course',
-                          onPressed: _deleteCourse,
-                          icon: const Icon(Icons.delete_outline,
-                              color: AppColors.red500),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
+                    ),
+                  ],
 
                   // ── Edit course form (hidden by default) ─────────────────
                   if (_showingEdit) ...[
@@ -511,6 +604,7 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
                               const Text('Published'),
                               const Spacer(),
                               AppButton(
+                                variant: ButtonVariant.confirm,
                                 loading: _saving,
                                 onPressed: _save,
                                 child: const Text('Save changes'),
@@ -543,9 +637,14 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
                                     SubscriptionType.subscription: 'Subscription',
                                     SubscriptionType.lifetime: 'Lifetime',
                                   };
+                                  final isSel = _subscriptionType == t;
                                   return ChoiceChip(
                                     label: Text(labels[t]!),
-                                    selected: _subscriptionType == t,
+                                    labelStyle: TextStyle(
+                                      color: isSel ? Colors.white : (isDark ? Colors.white70 : AppColors.textPrimary),
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                    selected: isSel,
                                     onSelected: (_) => setState(() {
                                       _subscriptionType = t;
                                       setLocal(() {});
@@ -565,9 +664,14 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
                                   spacing: 8,
                                   runSpacing: 8,
                                   children: ValidityPeriod.values.map((p) {
+                                    final isSel = _validityPeriod == p;
                                     return ChoiceChip(
                                       label: Text(validityPeriodLabel(p)),
-                                      selected: _validityPeriod == p,
+                                      labelStyle: TextStyle(
+                                        color: isSel ? Colors.white : (isDark ? Colors.white70 : AppColors.textPrimary),
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                      selected: isSel,
                                       onSelected: (_) => setState(() {
                                         _validityPeriod = p;
                                         setLocal(() {});
@@ -605,9 +709,14 @@ class _CourseEditorPageState extends State<CourseEditorPage> {
                                       RenewalPolicy.auto:     'Auto Renew',
                                       RenewalPolicy.manual:   'Manual Renew',
                                     };
+                                    final isSel = _renewalPolicy == r;
                                     return ChoiceChip(
                                       label: Text(labels[r]!),
-                                      selected: _renewalPolicy == r,
+                                      labelStyle: TextStyle(
+                                        color: isSel ? Colors.white : (isDark ? Colors.white70 : AppColors.textPrimary),
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                      selected: isSel,
                                       onSelected: (_) => setState(() {
                                         _renewalPolicy = r;
                                         setLocal(() {});
@@ -1234,787 +1343,7 @@ class _StatusChip extends StatelessWidget {
   }
 }
 
-
-/// Add / edit lecture dialog with Cloudinary upload for video & documents.
-class _LectureDialog extends StatefulWidget {
-  final String courseId;
-  final Lecture? lecture;
-  final int nextOrderIndex;
-  const _LectureDialog({
-    required this.courseId,
-    required this.lecture,
-    required this.nextOrderIndex,
-  });
-
-  @override
-  State<_LectureDialog> createState() => _LectureDialogState();
-}
-
-class _LectureDialogState extends State<_LectureDialog> {
-  final _title = TextEditingController();
-  final _description = TextEditingController();
-  // These store the Cloudinary URLs after successful upload
-  String _videoUrl = '';
-  String _documentUrl = '';
-  final _duration = TextEditingController();
-  LectureType _type = LectureType.recorded;
-  bool _freePreview = false;
-  DateTime? _scheduledAt;
-  bool _goLiveNowChoice = true;
-  bool _saving = false;
-  bool _uploading = false;
-  double _uploadProgress = 0; // 0.0 – 1.0
-  int _uploadTotalBytes = 0;
-
-  // Names of picked files (for display only)
-  String _pickedVideoName = '';
-  String _pickedDocName = '';
-
-  static const int _maxBytes = 100 * 1024 * 1024; // 100 MB
-
-  bool get _isEdit => widget.lecture != null;
-
-  @override
-  void initState() {
-    super.initState();
-    final l = widget.lecture;
-    if (l != null) {
-      _title.text = l.title;
-      _description.text = l.description ?? '';
-      _videoUrl = l.videoUrl ?? '';
-      _documentUrl = l.documentUrl ?? '';
-      _duration.text = l.durationSec == null ? '' : '${l.durationSec}';
-      _type = l.type;
-      _freePreview = l.isFreePreview;
-      _scheduledAt = l.scheduledAt;
-      _goLiveNowChoice = l.scheduledAt == null;
-      if (_videoUrl.isNotEmpty) _pickedVideoName = 'Existing upload';
-      if (_documentUrl.isNotEmpty) _pickedDocName = 'Existing upload';
-    }
-  }
-
-  @override
-  void dispose() {
-    _title.dispose();
-    _description.dispose();
-    _duration.dispose();
-    super.dispose();
-  }
-
-  Future<void> _pickAndUpload({required bool video}) async {
-    final result = await FilePicker.platform.pickFiles(
-      type: video ? FileType.video : FileType.any,
-      withData: true,
-      allowCompression: false,
-    );
-    if (result == null || result.files.isEmpty) return;
-    final file = result.files.first;
-
-    Uint8List? bytes = file.bytes;
-    if (bytes == null && file.path != null) {
-      bytes = await File(file.path!).readAsBytes();
-    }
-    if (bytes == null) {
-      toast.error('Could not read file');
-      return;
-    }
-
-    // 100 MB size guard
-    if (bytes.length > _maxBytes) {
-      toast.error(
-          'File exceeds 100 MB limit (${(bytes.length / 1024 / 1024).toStringAsFixed(1)} MB)');
-      return;
-    }
-
-    setState(() {
-      _uploading = true;
-      _uploadProgress = 0;
-      _uploadTotalBytes = bytes!.length;
-    });
-
-    try {
-      final url = await uploadToCloudinary(
-        bytes: bytes,
-        filename: file.name,
-        video: video,
-        onProgress: (p) => setState(() => _uploadProgress = p),
-      );
-      if (!mounted) return;
-      setState(() {
-        if (video) {
-          _videoUrl = url;
-          _pickedVideoName = file.name;
-        } else {
-          _documentUrl = url;
-          _pickedDocName = file.name;
-        }
-      });
-      toast.success('Upload complete ✓');
-    } on Object catch (e) {
-      toast.error(e.toString());
-    } finally {
-      if (mounted) setState(() => _uploading = false);
-    }
-  }
-
-  Future<void> _pickSchedule() async {
-    final now = DateTime.now();
-    final date = await showDatePicker(
-      context: context,
-      initialDate: _scheduledAt ?? now,
-      firstDate: now.subtract(const Duration(days: 1)),
-      lastDate: now.add(const Duration(days: 365)),
-    );
-    if (date == null) return;
-    if (!mounted) return;
-    final time = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.fromDateTime(_scheduledAt ?? now),
-    );
-    if (time == null) return;
-    setState(() {
-      _scheduledAt = DateTime(
-          date.year, date.month, date.day, time.hour, time.minute);
-    });
-  }
-
-  Future<void> _submit() async {
-    if (_title.text.trim().isEmpty) {
-      toast.error('Enter a title');
-      return;
-    }
-    setState(() => _saving = true);
-    final body = <String, dynamic>{
-      'title': _title.text.trim(),
-      'description': _description.text.trim(),
-      'type': lectureTypeToString(_type),
-      'isFreePreview': _freePreview,
-    };
-    if (_videoUrl.isNotEmpty) body['videoUrl'] = _videoUrl;
-    if (_documentUrl.isNotEmpty) body['documentUrl'] = _documentUrl;
-    final dur = int.tryParse(_duration.text.trim());
-    if (dur != null) body['durationSec'] = dur;
-    if (_scheduledAt != null) {
-      body['scheduledAt'] = _scheduledAt!.toUtc().toIso8601String();
-    }
-    if (!_isEdit) body['orderIndex'] = widget.nextOrderIndex;
-
-    try {
-      if (_isEdit) {
-        await LecturesApi.update(widget.lecture!.id, body);
-        if (!mounted) return;
-        Navigator.pop(context, true);
-      } else {
-        final lecture = await CoursesApi.addLecture(widget.courseId, body);
-        if (!mounted) return;
-        Navigator.pop(context, lecture);
-      }
-    } on Object catch (e) {
-      toast.error(e.toString());
-      setState(() => _saving = false);
-    }
-  }
-
-  // ── Helpers ──────────────────────────────────────────────────────────
-
-  String _fmtMB(int bytes) =>
-      '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
-
-  Widget _uploadedBadge(String filename) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: const Color(0xFFECFDF5),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: const Color(0xFF6EE7B7)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Icon(Icons.check_circle_rounded,
-              color: Color(0xFF059669), size: 16),
-          const SizedBox(width: 6),
-          Flexible(
-            child: Text(
-              filename,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                  fontSize: 12,
-                  color: Color(0xFF065F46),
-                  fontWeight: FontWeight.w600),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _filePicker({
-    required String label,
-    required IconData icon,
-    required bool isVideo,
-    required String uploadedName,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(label,
-            style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: AppColors.ink700)),
-        const SizedBox(height: 4),
-        // 100 MB limit note
-        Row(
-          children: [
-            const Icon(Icons.info_outline, size: 13, color: AppColors.ink400),
-            const SizedBox(width: 4),
-            Text(
-              'Maximum file size: 100 MB',
-              style: const TextStyle(fontSize: 11, color: AppColors.ink400),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            // Pick file button
-            OutlinedButton.icon(
-              onPressed: _uploading ? null : () => _pickAndUpload(video: isVideo),
-              icon: Icon(icon, size: 18),
-              label: Text(
-                uploadedName.isEmpty ? 'Choose file from device' : 'Replace file',
-                style: const TextStyle(fontSize: 13),
-              ),
-              style: OutlinedButton.styleFrom(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                side: const BorderSide(color: AppColors.brand500),
-                foregroundColor: AppColors.brand600,
-              ),
-            ),
-            const SizedBox(width: 10),
-            // Show uploaded file badge
-            if (uploadedName.isNotEmpty)
-              Flexible(child: _uploadedBadge(uploadedName)),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _uploadProgressWidget() {
-    final pct = (_uploadProgress * 100).clamp(0, 100).round();
-    final uploadedBytes =
-        (_uploadProgress * _uploadTotalBytes).round();
-    final remainingBytes = _uploadTotalBytes - uploadedBytes;
-    final isIndeterminate = _uploadProgress == 0;
-
-    return Container(
-      margin: const EdgeInsets.only(top: 4, bottom: 4),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF0F4FF),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFBFD7FF)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Title row
-          Row(
-            children: [
-              const Icon(Icons.cloud_upload_outlined,
-                  size: 18, color: AppColors.brand600),
-              const SizedBox(width: 8),
-              const Text('Uploading…',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 13,
-                      color: AppColors.brand700)),
-              const Spacer(),
-              // Percentage badge
-              Container(
-                padding: const EdgeInsets.symmetric(
-                    horizontal: 9, vertical: 3),
-                decoration: BoxDecoration(
-                  color: AppColors.brand500,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text(
-                  '$pct%',
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          // Progress bar
-          ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: LinearProgressIndicator(
-              value: isIndeterminate ? null : _uploadProgress,
-              minHeight: 8,
-              backgroundColor: const Color(0xFFD1E3FF),
-              valueColor:
-                  const AlwaysStoppedAnimation<Color>(AppColors.brand500),
-            ),
-          ),
-          const SizedBox(height: 8),
-          // Uploaded / Remaining row — use Wrap to avoid overflow on small screens
-          Wrap(
-            spacing: 12,
-            runSpacing: 4,
-            children: [
-              _statPill(
-                icon: Icons.upload_rounded,
-                label: 'Uploaded',
-                value: _fmtMB(uploadedBytes),
-                color: const Color(0xFF059669),
-              ),
-              _statPill(
-                icon: Icons.hourglass_bottom_rounded,
-                label: 'Remaining',
-                value: _fmtMB(remainingBytes.clamp(0, _uploadTotalBytes)),
-                color: AppColors.brand500,
-              ),
-              Text(
-                'Total: ${_fmtMB(_uploadTotalBytes)}',
-                style: const TextStyle(
-                    fontSize: 11, color: AppColors.ink400),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _statPill({
-    required IconData icon,
-    required String label,
-    required String value,
-    required Color color,
-  }) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 13, color: color),
-        const SizedBox(width: 3),
-        Text('$label: ',
-            style: TextStyle(
-                fontSize: 11,
-                color: AppColors.ink500,
-                fontWeight: FontWeight.w500)),
-        Text(value,
-            style: TextStyle(
-                fontSize: 11,
-                color: color,
-                fontWeight: FontWeight.w700)),
-      ],
-    );
-  }
-
-  // ── build ─────────────────────────────────────────────────────────────
-  @override
-  Widget build(BuildContext context) {
-    final showVideo = _type == LectureType.recorded;
-    final showDocument = _type == LectureType.document;
-    final showSchedule =
-        _type == LectureType.live || _type == LectureType.stream;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isMobile = MediaQuery.sizeOf(context).width < 600;
-
-    final dialogBody = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        AppInput(label: 'Title', controller: _title),
-        const SizedBox(height: 12),
-        AppInput(
-            label: 'Description',
-            controller: _description,
-            maxLines: 2),
-        const SizedBox(height: 12),
-        Text(
-          'Type',
-          style: GoogleFonts.poppins(
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-            color: isDark ? const Color(0xFF94A3B8) : AppColors.ink700,
-          ),
-        ),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final t in LectureType.values)
-              Builder(builder: (context) {
-                final IconData typeIcon;
-                final Color typeColor;
-                switch (t) {
-                  case LectureType.recorded:
-                    typeIcon  = Icons.play_circle_fill_rounded;
-                    typeColor = const Color(0xFF3B82F6);
-                    break;
-                  case LectureType.live:
-                    typeIcon  = Icons.sensors_rounded;
-                    typeColor = const Color(0xFF6366F1);
-                    break;
-                  case LectureType.stream:
-                    typeIcon  = Icons.podcasts_rounded;
-                    typeColor = const Color(0xFFEF4444);
-                    break;
-                  case LectureType.document:
-                    typeIcon  = Icons.description_rounded;
-                    typeColor = const Color(0xFF0891B2);
-                    break;
-                }
-                final isSelected = _type == t;
-
-                return Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(12),
-                    boxShadow: isSelected
-                        ? [
-                            BoxShadow(
-                              color: typeColor.withOpacity(0.35),
-                              blurRadius: 10,
-                              spreadRadius: -1,
-                              offset: const Offset(0, 3),
-                            )
-                          ]
-                        : null,
-                  ),
-                  child: ChoiceChip(
-                    avatar: Icon(
-                      typeIcon,
-                      size: 15,
-                      color: isSelected ? Colors.white : typeColor,
-                    ),
-                    label: Text(lectureTypeToUiString(t)),
-                    selected: isSelected,
-                    onSelected: (_) => setState(() => _type = t),
-                    selectedColor: typeColor,
-                    backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFF1F5F9),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: BorderSide(
-                        color: isSelected ? typeColor : typeColor.withOpacity(0.25),
-                        width: 1.5,
-                      ),
-                    ),
-                    labelStyle: GoogleFonts.poppins(
-                      color: isSelected
-                          ? Colors.white
-                          : (isDark ? const Color(0xFF94A3B8) : AppColors.ink700),
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                    ),
-                  ),
-                );
-              }),
-          ],
-        ),
-        const SizedBox(height: 14),
-
-        if (showVideo) ...[
-          _filePicker(
-            label: 'Video File',
-            icon: Icons.video_library_rounded,
-            isVideo: true,
-            uploadedName: _pickedVideoName,
-          ),
-          const SizedBox(height: 12),
-        ],
-
-        if (showDocument) ...[
-          _filePicker(
-            label: 'Document File',
-            icon: Icons.upload_file_rounded,
-            isVideo: false,
-            uploadedName: _pickedDocName,
-          ),
-          const SizedBox(height: 12),
-        ],
-
-        if (showSchedule) ...[
-          Text(
-            'Timing',
-            style: GoogleFonts.poppins(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: isDark ? const Color(0xFF94A3B8) : AppColors.ink700,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(12),
-                  boxShadow: _goLiveNowChoice
-                      ? [
-                          BoxShadow(
-                            color: const Color(0xFF6366F1).withOpacity(0.35),
-                            blurRadius: 10,
-                            spreadRadius: -1,
-                            offset: const Offset(0, 3),
-                          )
-                        ]
-                      : null,
-                ),
-                child: ChoiceChip(
-                  avatar: Icon(
-                    Icons.flash_on_rounded,
-                    size: 15,
-                    color: _goLiveNowChoice
-                        ? Colors.white
-                        : (isDark ? const Color(0xFF94A3B8) : AppColors.ink700),
-                  ),
-                  label: const Text('Go Live Now'),
-                  selected: _goLiveNowChoice,
-                  onSelected: (val) {
-                    if (val) {
-                      setState(() {
-                        _goLiveNowChoice = true;
-                        _scheduledAt = null;
-                      });
-                    }
-                  },
-                  selectedColor: const Color(0xFF6366F1),
-                  backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFF1F5F9),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: BorderSide(
-                      color: _goLiveNowChoice
-                          ? const Color(0xFF6366F1)
-                          : Colors.transparent,
-                      width: 1.5,
-                    ),
-                  ),
-                  labelStyle: GoogleFonts.poppins(
-                    color: _goLiveNowChoice
-                        ? Colors.white
-                        : (isDark ? const Color(0xFF94A3B8) : AppColors.ink700),
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12,
-                  ),
-                ),
-              ),
-              Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(12),
-                  boxShadow: !_goLiveNowChoice
-                      ? [
-                          BoxShadow(
-                            color: const Color(0xFF6366F1).withOpacity(0.35),
-                            blurRadius: 10,
-                            spreadRadius: -1,
-                            offset: const Offset(0, 3),
-                          )
-                        ]
-                      : null,
-                ),
-                child: ChoiceChip(
-                  avatar: Icon(
-                    Icons.calendar_month_rounded,
-                    size: 15,
-                    color: !_goLiveNowChoice
-                        ? Colors.white
-                        : (isDark ? const Color(0xFF94A3B8) : AppColors.ink700),
-                  ),
-                  label: Text(_type == LectureType.live
-                      ? 'Schedule Meeting'
-                      : 'Schedule Live Stream'),
-                  selected: !_goLiveNowChoice,
-                  onSelected: (val) {
-                    if (val) {
-                      setState(() => _goLiveNowChoice = false);
-                      _pickSchedule();
-                    }
-                  },
-                  selectedColor: const Color(0xFF6366F1),
-                  backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFF1F5F9),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: BorderSide(
-                      color: !_goLiveNowChoice
-                          ? const Color(0xFF6366F1)
-                          : Colors.transparent,
-                      width: 1.5,
-                    ),
-                  ),
-                  labelStyle: GoogleFonts.poppins(
-                    color: !_goLiveNowChoice
-                        ? Colors.white
-                        : (isDark ? const Color(0xFF94A3B8) : AppColors.ink700),
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          if (!_goLiveNowChoice) ...[
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _scheduledAt == null
-                        ? 'No schedule set'
-                        : 'Scheduled: ${_scheduledAt!.toLocal()}',
-                    style: GoogleFonts.poppins(
-                      color: isDark ? const Color(0xFF94A3B8) : AppColors.ink600,
-                      fontSize: 12.5,
-                    ),
-                  ),
-                ),
-                TextButton.icon(
-                  onPressed: _pickSchedule,
-                  icon: const Icon(Icons.event),
-                  label: const Text('Set time'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-          ],
-        ],
-
-        if (_uploading) _uploadProgressWidget(),
-      ],
-    );
-
-    final actionsList = [
-      TextButton(
-        onPressed:
-            (_saving || _uploading) ? null : () => Navigator.pop(context, false),
-        child: Text(
-          'Cancel',
-          style: GoogleFonts.poppins(
-            color: isDark ? const Color(0xFF94A3B8) : AppColors.ink600,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-      ),
-      AppButton(
-        size: ButtonSize.sm,
-        loading: _saving,
-        onPressed: (_uploading || _saving) ? null : _submit,
-        child: Text(_isEdit ? 'Save' : 'Add'),
-      ),
-    ];
-
-    if (isMobile) {
-      return Container(
-        decoration: BoxDecoration(
-          color: isDark ? AppColors.darkSurface : AppColors.surface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(AppRadius.xl2)),
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 20),
-                decoration: BoxDecoration(
-                  color: isDark ? AppColors.darkBorder : AppColors.border,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    gradient: kBrandGradient,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Icon(Icons.note_add_rounded, color: Colors.white, size: 20),
-                ),
-                const SizedBox(width: 12),
-                Text(
-                  _isEdit ? 'Edit Lecture' : 'Add Lecture',
-                  style: GoogleFonts.poppins(
-                    fontWeight: FontWeight.w800,
-                    fontSize: 20,
-                    color: isDark ? Colors.white : AppColors.textPrimary,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            Flexible(
-              child: SingleChildScrollView(
-                child: dialogBody,
-              ),
-            ),
-            const SizedBox(height: 24),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: actionsList,
-            ),
-          ],
-        ),
-      );
-    }
-
-    return AlertDialog(
-      backgroundColor: isDark ? const Color(0xFF161B2E) : Colors.white,
-      surfaceTintColor: Colors.transparent,
-      shadowColor: isDark ? Colors.black.withOpacity(0.6) : Colors.black.withOpacity(0.15),
-      elevation: 24,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(24),
-        side: BorderSide(
-          color: isDark ? const Color(0xFF2A2F45) : const Color(0xFFE2E8F0),
-          width: 1.5,
-        ),
-      ),
-      title: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              gradient: kBrandGradient,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: const Icon(Icons.note_add_rounded, color: Colors.white, size: 20),
-          ),
-          const SizedBox(width: 12),
-          Text(
-            _isEdit ? 'Edit Lecture' : 'Add Lecture',
-            style: GoogleFonts.poppins(
-              fontWeight: FontWeight.w800,
-              fontSize: 20,
-              color: isDark ? Colors.white : AppColors.textPrimary,
-            ),
-          ),
-        ],
-      ),
-      content: SizedBox(
-        width: 460,
-        child: SingleChildScrollView(
-          child: dialogBody,
-        ),
-      ),
-      actions: actionsList,
-    );
-  }
-}
+// Dangling dialog lines removed.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Teacher's full-page lecture list per category with manage actions
@@ -2280,6 +1609,32 @@ class _TeacherLectureListPage extends StatelessWidget {
             fontWeight: FontWeight.w800,
             letterSpacing: 0.5),
       ),
+    );
+  }
+}
+
+// ── _MetaChip: icon + label for the course header band ───────────────────────
+class _MetaChip extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  const _MetaChip({required this.icon, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 13, color: AppColors.secondaryTextOf(context)),
+        const SizedBox(width: 4),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            color: AppColors.secondaryTextOf(context),
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ],
     );
   }
 }

@@ -1,20 +1,20 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
+import 'package:provider/provider.dart';
 
 import '../models/models.dart';
 import '../services/courses_api.dart';
+import '../services/auth_provider.dart';
 import '../theme/app_theme.dart';
-import '../theme/motion.dart';
 import '../theme/responsive.dart';
 import '../widgets/app_input.dart';
 import '../widgets/aurora_background.dart';
 import '../widgets/course_card.dart';
 import '../widgets/navbar.dart';
-import '../widgets/particle_background.dart';
 import '../widgets/skeleton.dart';
+import '../services/socket_service.dart';
 
 /// Course catalog — fully responsive grid (1/2/3/4 cols).
 class CatalogPage extends StatefulWidget {
@@ -36,11 +36,37 @@ class _CatalogPageState extends State<CatalogPage> {
   void initState() {
     super.initState();
     _fetch();
+    _listenSocket();
+  }
+
+  void _listenSocket() {
+    try {
+      getSocket().on('course:created', (_) {
+        if (mounted) _fetch();
+      });
+      getSocket().on('course:updated', (_) {
+        if (mounted) _fetch();
+      });
+      getSocket().on('course:deleted', (_) {
+        if (mounted) _fetch();
+      });
+      getSocket().on('enrollment:changed', (_) {
+        if (mounted) _fetch();
+      });
+    } catch (e) {
+      debugPrint('[Socket] CatalogPage error: $e');
+    }
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
+    try {
+      getSocket().off('course:created');
+      getSocket().off('course:updated');
+      getSocket().off('course:deleted');
+      getSocket().off('enrollment:changed');
+    } catch (_) {}
     super.dispose();
   }
 
@@ -71,69 +97,57 @@ class _CatalogPageState extends State<CatalogPage> {
 
   @override
   Widget build(BuildContext context) {
-    final pad = responsivePadding(context);
-    final hPad = pad.horizontal / 2;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return AppScaffold(
-      body: AuroraBackground(
-        child: ParticleBackground(
-          child: ResponsiveBuilder(
-        builder: (context, size, constraints) {
-          final w = constraints.maxWidth;
-          final cols = w < 600 ? 1 : (w < 900 ? 2 : (w < 1280 ? 3 : 4));
+    return Scaffold(
+      backgroundColor: isDark ? AppColors.darkBackground : AppColors.background,
+      body: SafeArea(
+        child: ResponsiveBuilder(
+          builder: (context, size, constraints) {
+            final w = constraints.maxWidth;
+            final cols = w < 600 ? 1 : (w < 900 ? 2 : (w < 1280 ? 3 : 4));
+            const hPad = 16.0;
 
-          return SingleChildScrollView(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: kContentMaxWidth),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // ── Gradient header ──────────────────────────────────
+            return SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                    // ── Compact gradient header (72px) ────────────────────
                     Container(
                       width: double.infinity,
-                      decoration:
-                          BoxDecoration(gradient: kBrandGradient),
-                      padding: EdgeInsets.fromLTRB(
-                          hPad, size == ScreenSize.mobile ? 24 : 32,
-                          hPad, size == ScreenSize.mobile ? 20 : 32),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      height: 72,
+                      decoration: BoxDecoration(gradient: kBrandGradient),
+                      padding: EdgeInsets.symmetric(horizontal: hPad),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
-                          Text(
+                          const Icon(Icons.explore_rounded,
+                              color: Colors.white70, size: 20),
+                          const SizedBox(width: 10),
+                          const Text(
                             'Explore Courses',
                             style: TextStyle(
-                              fontSize:
-                                  size == ScreenSize.mobile ? 24.0 : 30.0,
+                              fontSize: 18,
                               fontWeight: FontWeight.w700,
                               color: Colors.white,
                             ),
-                          )
-                              .animate()
-                              .fadeIn(duration: Motion.slow)
-                              .slideY(begin: 0.2, end: 0, duration: Motion.slow, curve: Motion.standard),
-                          const SizedBox(height: 5),
-                          const Text(
-                            'Find your next skill from expert-led courses.',
-                            style: TextStyle(
-                              color: Colors.white70,
-                              fontSize: 14,
+                          ),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child: AppInput(
+                              hint: 'Search courses...',
+                              prefix: const Icon(Icons.search,
+                                  color: AppColors.ink400, size: 18),
+                              onChanged: _onSearch,
                             ),
-                          ).animate(delay: Motion.stagger).fadeIn(duration: Motion.slow),
-                          const SizedBox(height: 18),
-                          AppInput(
-                            hint: 'Search courses...',
-                            prefix: const Icon(Icons.search,
-                                color: AppColors.ink400, size: 20),
-                            onChanged: _onSearch,
-                          ).animate(delay: Motion.stagger * 2).fadeIn(duration: Motion.slow),
+                          ),
                         ],
                       ),
                     ),
 
-                    // ── Category chips ───────────────────────────────────
+                    // ── Category chips ────────────────────────────────────
                     Padding(
-                      padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 6),
+                      padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 4),
                       child: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: Row(
@@ -158,7 +172,7 @@ class _CatalogPageState extends State<CatalogPage> {
                     // ── Grid ─────────────────────────────────────────────
                     Padding(
                       padding: EdgeInsets.fromLTRB(
-                          hPad, 10, hPad, size == ScreenSize.mobile ? 24 : 40),
+                          hPad, 10, hPad, size == ScreenSize.mobile ? 20 : 32),
                       child: _loading
                           ? _SkeletonGrid(cols: cols)
                           : _courses.isEmpty
@@ -192,6 +206,17 @@ class _CatalogPageState extends State<CatalogPage> {
                                         course: _courses[i],
                                         index: i,
                                         onTap: () async {
+                                          final loggedIn = Provider.of<AuthProvider>(context, listen: false).isAuthenticated;
+                                          if (!loggedIn) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('Please log in to view this course'),
+                                                duration: Duration(seconds: 2),
+                                              ),
+                                            );
+                                            context.push('/login?redirect=${Uri.encodeComponent('/courses/${_courses[i].id}')}');
+                                            return;
+                                          }
                                           await context.push('/courses/${_courses[i].id}');
                                           _fetch();
                                         },
@@ -211,21 +236,29 @@ class _CatalogPageState extends State<CatalogPage> {
                                         course: _courses[i],
                                         index: i,
                                         onTap: () async {
+                                          final loggedIn = Provider.of<AuthProvider>(context, listen: false).isAuthenticated;
+                                          if (!loggedIn) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('Please log in to view this course'),
+                                                duration: Duration(seconds: 2),
+                                              ),
+                                            );
+                                            context.push('/login?redirect=${Uri.encodeComponent('/courses/${_courses[i].id}')}');
+                                            return;
+                                          }
                                           await context.push('/courses/${_courses[i].id}');
                                           _fetch();
                                         },
                                       ),
                                     ),
                     ),
-                  ],
-                ),
+                ],
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
-    ),
-    ),
     );
   }
 }
@@ -247,27 +280,24 @@ class _CategoryChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    return PressableScale(
+    return GestureDetector(
       onTap: onTap,
       child: AnimatedContainer(
-        duration: Motion.fast,
-        curve: Motion.standard,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeInOut,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         decoration: BoxDecoration(
           gradient: selected ? kBrandGradient : null,
-          color: selected ? null : (isDark ? AppColors.darkSurface : AppColors.surface),
+          color: selected ? null : AppColors.surfaceOf(context),
           borderRadius: BorderRadius.circular(AppRadius.pill),
           border: Border.all(
-            color: selected ? Colors.transparent : (isDark ? AppColors.darkLine : AppColors.line),
+            color: selected ? Colors.transparent : AppColors.borderOf(context),
           ),
-          boxShadow: selected ? AppShadows.glow : null,
         ),
         child: Text(
           label,
           style: TextStyle(
-            color: selected ? Colors.white : (isDark ? Colors.white70 : AppColors.ink700),
+            color: selected ? Colors.white : AppColors.primaryTextOf(context),
             fontWeight: FontWeight.w600,
             fontSize: 13,
           ),

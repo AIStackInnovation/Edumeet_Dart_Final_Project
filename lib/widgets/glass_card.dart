@@ -1,5 +1,6 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import '../theme/app_theme.dart';
 
 class GlassCard extends StatelessWidget {
   final Widget child;
@@ -21,38 +22,46 @@ class GlassCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final effectiveRadius = radius ?? 22.0;
+    final effectiveRadius = radius ?? AppRadius.lg; // Defaults to 16px radius
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
-    final cardColor = theme.cardColor.withOpacity(0.72);
+    final cardColor = isDark
+        ? AppColors.darkSurface.withAlpha(220) // Glass-like dark surface
+        : Colors.white.withAlpha(210); // Glass-like white surface
+
     final borderColor = isDark
-        ? Colors.white.withOpacity(0.12)
-        : Colors.white.withOpacity(0.6);
+        ? AppColors.darkBorder
+        : AppColors.border;
+
+    final defaultShadows = isDark
+        ? [
+            const BoxShadow(
+              color: Colors.black26,
+              blurRadius: 12,
+              offset: Offset(0, 4),
+            )
+          ]
+        : [
+            BoxShadow(
+              color: const Color(0xFF0F172A).withAlpha(15), // ~6% opacity
+              blurRadius: 16,
+              offset: const Offset(0, 4),
+            ),
+          ];
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(effectiveRadius),
       clipBehavior: clipBehavior,
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
         child: Container(
           padding: padding,
           decoration: BoxDecoration(
             color: cardColor,
             borderRadius: BorderRadius.circular(effectiveRadius),
-            border: border ?? Border.all(color: borderColor),
-            boxShadow: boxShadow ?? [
-              BoxShadow(
-                color: const Color(0xFF273553).withOpacity(0.10),
-                blurRadius: 30,
-                offset: const Offset(0, 12),
-              ),
-              BoxShadow(
-                color: const Color(0xFF6366F1).withOpacity(0.06),
-                blurRadius: 60,
-                spreadRadius: 4,
-              ),
-            ],
+            border: border ?? Border.all(color: borderColor, width: 1.0),
+            boxShadow: boxShadow ?? defaultShadows,
           ),
           child: child,
         ),

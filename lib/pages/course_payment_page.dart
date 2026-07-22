@@ -4,13 +4,14 @@ import 'package:google_fonts/google_fonts.dart';
 
 import '../models/models.dart';
 import '../services/courses_api.dart';
+import '../services/payments_api.dart';
+import '../services/subscriptions_api.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_button.dart';
 import '../widgets/aurora_background.dart';
 import '../widgets/badge.dart';
 import '../widgets/glass_card.dart';
 import '../widgets/navbar.dart';
-import '../widgets/particle_background.dart';
 import '../widgets/spinner.dart';
 import '../widgets/toast.dart';
 
@@ -30,10 +31,9 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
   bool _loadingCourse = true;
   bool _processing = false;
   Course? _course;
+  List<CoursePlan> _coursePlans = [];
+  CoursePlan? _selectedPlan;
   String _selectedMethod = 'card';
-  // Selected validity plan: defaults to course's own validity, but student may
-  // choose a different plan on renewal (1M / 3M / 6M / 12M).
-  ValidityPeriod _selectedValidity = ValidityPeriod.oneMonth;
 
   final _cardNumCtrl = TextEditingController(text: '4111 2222 3333 4444');
   final _expiryCtrl  = TextEditingController(text: '12/28');
@@ -56,22 +56,21 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
   Future<void> _loadCourse() async {
     try {
       final detail = await CoursesApi.get(widget.courseId);
+      final plansJson = await SubscriptionsApi.getPlans(widget.courseId);
       if (!mounted) return;
+
       final c = detail.course;
-      // Pre-select validity period that matches the course's own setting
-      ValidityPeriod preselect = ValidityPeriod.oneMonth;
-      if (c.validityDays == null) {
-        preselect = ValidityPeriod.lifetime;
-      } else if (c.validityDays == 90) {
-        preselect = ValidityPeriod.threeMonths;
-      } else if (c.validityDays == 180) {
-        preselect = ValidityPeriod.sixMonths;
-      } else if (c.validityDays == 365) {
-        preselect = ValidityPeriod.twelveMonths;
-      }
+      final plans = plansJson
+          .map((pj) => CoursePlan.fromJson(Map<String, dynamic>.from(pj)))
+          .toList();
+      final enabledPlans = plans.where((p) => p.isEnabled).toList();
+
       setState(() {
         _course = c;
-        _selectedValidity = preselect;
+        _coursePlans = enabledPlans;
+        if (enabledPlans.isNotEmpty) {
+          _selectedPlan = enabledPlans.first;
+        }
         _loadingCourse = false;
       });
     } catch (_) {
@@ -79,17 +78,9 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
     }
   }
 
-  /// Price to display for the selected validity plan.
   double get _selectedPrice {
-    final base = (_course?.priceCents ?? 0) / 100.0;
-    switch (_selectedValidity) {
-      case ValidityPeriod.oneMonth:     return base;
-      case ValidityPeriod.threeMonths:  return (base * 3 * 0.90);   // 10% off
-      case ValidityPeriod.sixMonths:    return (base * 6 * 0.85);   // 15% off
-      case ValidityPeriod.twelveMonths: return (base * 12 * 0.75);  // 25% off
-      case ValidityPeriod.lifetime:     return (base * 12 * 0.60);  // 40% off
-      case ValidityPeriod.custom:       return base;
-    }
+    if (_selectedPlan == null) return 0.0;
+    return _selectedPlan!.discountedPrice;
   }
 
   String _formatPrice(double amount) {
@@ -98,14 +89,48 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
   }
 
   Future<void> _pay() async {
+    if (_selectedPlan == null) {
+      toast.error('Please select a plan');
+      return;
+    }
     setState(() => _processing = true);
-    await Future.delayed(const Duration(milliseconds: 1800));
-    if (!mounted) return;
-    setState(() => _processing = false);
-    toast.success(
-      'Access renewed for ${validityPeriodLabel(_selectedValidity)}! Enjoy your course.',
-    );
-    context.go('/library');
+    try {
+      // 1. Create order on the backend
+      final order = await PaymentsApi.createOrder(
+        widget.courseId,
+        'purchase',
+        planId: _selectedPlan!.id,
+      );
+
+      final isFree = order['isFree'] == true;
+      if (isFree) {
+        if (!mounted) return;
+        toast.success('Enrolled successfully for Free!');
+        context.go('/library');
+        return;
+      }
+
+      final orderId = order['razorpayOrderId']?.toString();
+
+      if (orderId != null) {
+        // 2. Verify with mock signature (since we are on mobile with no Razorpay SDK)
+        await PaymentsApi.verifyPayment(
+          razorpayOrderId: orderId,
+          razorpayPaymentId: 'mock_payment_id_${DateTime.now().millisecondsSinceEpoch}',
+          razorpaySignature: 'mock_signature',
+        );
+      }
+
+      if (!mounted) return;
+      toast.success(
+        'Access granted for ${_selectedPlan!.label}! Enjoy your course.',
+      );
+      context.go('/library');
+    } catch (e) {
+      toast.error(e.toString());
+    } finally {
+      if (mounted) setState(() => _processing = false);
+    }
   }
 
   @override
@@ -114,9 +139,22 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
 
     final isMobile = MediaQuery.sizeOf(context).width < 900;
 
-    return AppScaffold(
+    return Scaffold(
+      backgroundColor: isDark ? AppColors.darkBackground : AppColors.background,
+      appBar: AppBar(
+        backgroundColor: isDark ? AppColors.darkSurface : AppColors.surface,
+        foregroundColor: isDark ? Colors.white : AppColors.textPrimary,
+        elevation: 0.5,
+        leading: const BackButton(),
+        title: Text(
+          'Checkout',
+          style: GoogleFonts.poppins(
+            fontWeight: FontWeight.w800,
+            fontSize: 18,
+          ),
+        ),
+      ),
       body: AuroraBackground(
-        child: ParticleBackground(
           child: Center(
             child: SingleChildScrollView(
               padding: EdgeInsets.symmetric(horizontal: isMobile ? 12 : 24, vertical: isMobile ? 20 : 80),
@@ -131,22 +169,12 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
             ),
           ),
         ),
-      ),
     );
   }
 
   Widget _buildContent(bool isDark) {
     final c = _course!;
     final renewalAllowed = c.renewalPolicy != RenewalPolicy.disabled;
-
-    // Available validity plans for renewal
-    final plans = [
-      ValidityPeriod.oneMonth,
-      ValidityPeriod.threeMonths,
-      ValidityPeriod.sixMonths,
-      ValidityPeriod.twelveMonths,
-      ValidityPeriod.lifetime,
-    ];
 
     final isMobile = MediaQuery.sizeOf(context).width < 900;
     return GlassCard(
@@ -157,12 +185,6 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
           // ── Header ─────────────────────────────────────────────────────
           Row(
             children: [
-              IconButton(
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => context.pop(),
-                tooltip: 'Cancel',
-              ),
-              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
@@ -286,7 +308,7 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
           const SizedBox(height: 20),
 
           // ── Renewal Plan Selector ─────────────────────────────────────
-          if (renewalAllowed && c.subscriptionType != SubscriptionType.lifetime) ...[
+          if (_coursePlans.isNotEmpty) ...[
             Text(
               'Choose Your Plan',
               style: GoogleFonts.poppins(
@@ -296,33 +318,14 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
               ),
             ),
             const SizedBox(height: 10),
-            ...plans.map((plan) {
-              final days = validityPeriodToDays(plan);
-              final planPrice = (() {
-                final base = (c.priceCents) / 100.0;
-                switch (plan) {
-                  case ValidityPeriod.oneMonth:     return base;
-                  case ValidityPeriod.threeMonths:  return base * 3 * 0.90;
-                  case ValidityPeriod.sixMonths:    return base * 6 * 0.85;
-                  case ValidityPeriod.twelveMonths: return base * 12 * 0.75;
-                  case ValidityPeriod.lifetime:     return base * 12 * 0.60;
-                  case ValidityPeriod.custom:       return base;
-                }
-              })();
+            ..._coursePlans.map((plan) {
+              final days = plan.durationDays;
+              final discountedPrice = plan.discountedPrice;
+              final discount = plan.discountPercent > 0 ? '${plan.discountPercent}% off' : null;
 
-              final discount = (() {
-                switch (plan) {
-                  case ValidityPeriod.threeMonths:  return '10% off';
-                  case ValidityPeriod.sixMonths:    return '15% off';
-                  case ValidityPeriod.twelveMonths: return '25% off';
-                  case ValidityPeriod.lifetime:     return '40% off';
-                  default: return null;
-                }
-              })();
-
-              final isSelected = _selectedValidity == plan;
+              final isSelected = _selectedPlan?.id == plan.id;
               return GestureDetector(
-                onTap: () => setState(() => _selectedValidity = plan),
+                onTap: () => setState(() => _selectedPlan = plan),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 180),
                   margin: const EdgeInsets.only(bottom: 8),
@@ -356,7 +359,7 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              validityPeriodLabel(plan),
+                              plan.label,
                               style: GoogleFonts.poppins(
                                 fontWeight: FontWeight.w700,
                                 fontSize: 14,
@@ -365,14 +368,13 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
                                     : (isDark ? Colors.white : AppColors.textPrimary),
                               ),
                             ),
-                            if (days != null)
-                              Text(
-                                '$days days of full access',
-                                style: GoogleFonts.poppins(
-                                  fontSize: 11.5,
-                                  color: isDark ? Colors.white54 : AppColors.ink400,
-                                ),
+                            Text(
+                              days != null ? '$days days of full access' : 'Lifetime unlimited access',
+                              style: GoogleFonts.poppins(
+                                fontSize: 11.5,
+                                color: isDark ? Colors.white54 : AppColors.ink400,
                               ),
+                            ),
                           ],
                         ),
                       ),
@@ -380,7 +382,7 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
                           Text(
-                            _formatPrice(planPrice),
+                            _formatPrice(discountedPrice),
                             style: GoogleFonts.poppins(
                               fontWeight: FontWeight.w800,
                               fontSize: 15,
@@ -430,6 +432,10 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
               Expanded(
                 child: ChoiceChip(
                   label: const Text('Credit Card'),
+                  labelStyle: TextStyle(
+                    color: _selectedMethod == 'card' ? Colors.white : (isDark ? Colors.white70 : AppColors.textPrimary),
+                    fontWeight: FontWeight.w600,
+                  ),
                   selected: _selectedMethod == 'card',
                   onSelected: (_) => setState(() => _selectedMethod = 'card'),
                 ),
@@ -438,6 +444,10 @@ class _CoursePaymentPageState extends State<CoursePaymentPage> {
               Expanded(
                 child: ChoiceChip(
                   label: const Text('PayPal'),
+                  labelStyle: TextStyle(
+                    color: _selectedMethod == 'paypal' ? Colors.white : (isDark ? Colors.white70 : AppColors.textPrimary),
+                    fontWeight: FontWeight.w600,
+                  ),
                   selected: _selectedMethod == 'paypal',
                   onSelected: (_) => setState(() => _selectedMethod = 'paypal'),
                 ),

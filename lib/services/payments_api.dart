@@ -1,10 +1,11 @@
 import 'api.dart';
 
 class PaymentsApi {
-  static Future<Map<String, dynamic>> createOrder(String courseId, String type) async {
+  static Future<Map<String, dynamic>> createOrder(String courseId, String type, {String? planId}) async {
     final res = await Api.post('/payments/create-order', {
       'courseId': courseId,
       'type': type,
+      if (planId != null) 'planId': planId,
     });
     return asMap(res);
   }

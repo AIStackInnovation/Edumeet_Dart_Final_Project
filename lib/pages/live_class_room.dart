@@ -15,6 +15,7 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'package:dio/dio.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -25,11 +26,18 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import 'package:saver_gallery/saver_gallery.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:share_plus/share_plus.dart';
 
 import '../models/models.dart';
 import '../services/auth_provider.dart';
 import '../services/courses_api.dart';
 import '../services/socket_service.dart';
+import '../services/recordings_api.dart';
+import '../services/cloudinary_upload.dart';
+import '../services/sound_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_button.dart';
 import '../widgets/spinner.dart';
@@ -122,6 +130,7 @@ class _RemotePeer {
   bool? camOn;
   bool handRaised;
   bool? isScreenSharing;
+  bool isRecording;
   MediaStream? stream;
   final RTCVideoRenderer renderer;
   _RemotePeer({
@@ -130,7 +139,7 @@ class _RemotePeer {
     required this.displayName,
     required this.isHost,
     required this.renderer,
-  }) : handRaised = false;
+  }) : handRaised = false, isRecording = false;
 }
 
 class _FloatReaction {
@@ -156,6 +165,8 @@ class _LiveClassRoomState extends State<LiveClassRoom>
   bool _isHost = false;
   LectureType _lectureType = LectureType.live;
   String _deniedReason = '';
+  String _courseId = '';
+  int? _recordingStartedAt;
 
   // connection details
   String _roomName = '';
@@ -195,19 +206,33 @@ class _LiveClassRoomState extends State<LiveClassRoom>
   int _interactiveLimit = 50;
   int _streamLimit = 1000;
 
-  // recording
-  MediaRecorder? _mediaRecorder;
-  String? _recordingFilePath;
+
 
   // ui panels
   bool _showChat = false;
-  bool _showPollPanel = false;
+  bool _showNotesPanel = false;
+  double _notesHeight = 350.0;
+  double _notesWidth = 320.0;
+  Offset _notesPosition = const Offset(20, 100);
+  bool _notesPositionedInitially = false;
+  Offset _notesButtonPosition = const Offset(20, 200);
+  bool _notesButtonPositionedInitially = false;
+  final TextEditingController _notesController = TextEditingController();
+  Timer? _notesSaveTimer;
   bool _activeQuizLaunched = false;
   String _activeQuestion = "What is the correct result of: 2 + 2 * 2 ?";
-  final List<String> _quizOptions = ["4", "6", "8", "10"];
+  List<String> _quizOptions = ["4", "6", "8", "10"];
   int? _selectedStudentAnswer;
-  final List<int> _quizVotes = [3, 15, 2, 1];
+  List<int> _quizVotes = [0, 0, 0, 0];
   bool _studentSubmitted = false;
+
+  final TextEditingController _pollQuestionCtrl = TextEditingController(text: "What is the correct result of: 2 + 2 * 2 ?");
+  final List<TextEditingController> _pollOptCtrls = [
+    TextEditingController(text: "4"),
+    TextEditingController(text: "6"),
+    TextEditingController(text: "8"),
+    TextEditingController(text: "10"),
+  ];
   String? _pinnedUser;
   String _chatRecipient = 'everyone';
   double _chatHeight = 260.0; // resizable chat panel height (stream mode)
@@ -217,8 +242,11 @@ class _LiveClassRoomState extends State<LiveClassRoom>
   int _lastReactionMs = 0;
   bool _signalingReady = false;
   bool _disposed = false;
+  bool _isLeaveDialogShowing = false;
   Timer? _controlsTimer;
   bool _controlsVisible = true;
+  bool _startedScreenServiceForRecording = false;
+  bool _recordingStarting = false; // guard against double-tap
 
   void _resetControlsTimer() {
     if (_disposed) return;
@@ -230,6 +258,14 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       if (mounted && !_disposed) {
         _safeSetState(() => _controlsVisible = false);
       }
+    });
+  }
+
+  void _toggleControls() {
+    if (_disposed) return;
+    _controlsTimer?.cancel();
+    _safeSetState(() {
+      _controlsVisible = !_controlsVisible;
     });
   }
 
@@ -256,24 +292,23 @@ class _LiveClassRoomState extends State<LiveClassRoom>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_disposed) return;
     if (state == AppLifecycleState.resumed && _status == _Status.live) {
-      // Re-join the room if the socket reconnected while we were in background.
-      // The server will send join-approved again, which clears old peers and
-      // rebuilds peer connections — this is safe and idempotent.
       if (!socket.connected) {
         socket.connect();
       }
-      // Always emit join-room on resume so the server knows we're back.
-      // The server deduplicates this if the user is already in the room.
-      Future.delayed(const Duration(milliseconds: 500), () {
-        if (!_disposed && _status == _Status.live && socket.connected) {
-          socket.emit('join-room', {'roomName': _roomName});
-        }
-      });
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (_showChat) {
+      _scrollChat();
     }
   }
 
 
   Future<void> _init() async {
+    await _loadNotes();
     await _localRenderer.initialize();
     await _screenRenderer.initialize();
     _start();
@@ -292,11 +327,134 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     try { _screenRenderer.dispose(); } catch (_) {}
     _chatInput.dispose();
     _chatScroll.dispose();
+    _notesController.dispose();
+    _notesSaveTimer?.cancel();
+    _pollQuestionCtrl.dispose();
+    for (final c in _pollOptCtrls) {
+      c.dispose();
+    }
     super.dispose();
   }
 
   void _safeSetState(VoidCallback fn) {
-    if (!_disposed && mounted) setState(fn);
+    if (mounted && !_disposed) {
+      setState(fn);
+    }
+  }
+
+  Future<void> _loadNotes() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('notes_lecture_${widget.lectureId}');
+      if (saved != null) {
+        _notesController.text = saved;
+      }
+    } catch (e) {
+      debugPrint('Error loading notes: $e');
+    }
+  }
+
+  void _onNotesChanged(String val) {
+    _notesSaveTimer?.cancel();
+    _notesSaveTimer = Timer(const Duration(milliseconds: 500), () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('notes_lecture_${widget.lectureId}', val);
+      } catch (e) {
+        debugPrint('Error autosaving notes: $e');
+      }
+    });
+  }
+
+  Future<void> _exportToPdf() async {
+    final notesText = _notesController.text.trim();
+    if (notesText.isEmpty) {
+      toast.error('Notes are empty. Write something first!');
+      return;
+    }
+
+    try {
+      final pdf = pw.Document();
+      pdf.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          build: (pw.Context context) {
+            return pw.Padding(
+              padding: const pw.EdgeInsets.all(32),
+              child: pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text(
+                    'Lecture Notes',
+                    style: pw.TextStyle(
+                      fontSize: 24,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
+                  ),
+                  pw.SizedBox(height: 8),
+                  pw.Text(
+                    'Lecture ID: ${widget.lectureId}',
+                    style: const pw.TextStyle(
+                      fontSize: 12,
+                      color: PdfColors.grey700,
+                    ),
+                  ),
+                  pw.Text(
+                    'Exported on: ${DateTime.now().toLocal().toString().split('.')[0]}',
+                    style: const pw.TextStyle(
+                      fontSize: 12,
+                      color: PdfColors.grey700,
+                    ),
+                  ),
+                  pw.Divider(thickness: 1, color: PdfColors.grey400),
+                  pw.SizedBox(height: 16),
+                  pw.Text(
+                    notesText,
+                    style: const pw.TextStyle(fontSize: 14),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      );
+
+      final bytes = await pdf.save();
+      final fileName = 'Notes_${widget.lectureId}_${DateTime.now().millisecondsSinceEpoch}.pdf';
+      
+      // Save the PDF
+      if (Platform.isAndroid) {
+        final tempDir = await getTemporaryDirectory();
+        final file = File('${tempDir.path}/$fileName');
+        await file.writeAsBytes(bytes);
+        await Share.shareXFiles(
+          [XFile(file.path, mimeType: 'application/pdf')],
+          subject: 'Class Notes - Lecture ${widget.lectureId}',
+        );
+      } else if (Platform.isWindows) {
+        final homeDir = Platform.environment['USERPROFILE'];
+        if (homeDir != null) {
+          final dir = Directory('$homeDir\\Downloads');
+          if (await dir.exists()) {
+            final file = File('${dir.path}\\$fileName');
+            await file.writeAsBytes(bytes);
+            toast.success('Notes saved to Downloads folder 📝');
+            return;
+          }
+        }
+        final appDir = await getApplicationDocumentsDirectory();
+        final file = File('${appDir.path}\\$fileName');
+        await file.writeAsBytes(bytes);
+        toast.success('Notes saved to: ${file.path}');
+      } else {
+        final appDir = await getApplicationDocumentsDirectory();
+        final file = File('${appDir.path}/$fileName');
+        await file.writeAsBytes(bytes);
+        toast.success('Notes saved to: ${file.path}');
+      }
+    } catch (e) {
+      toast.error('Could not generate PDF: $e');
+    }
   }
 
   // ---------------------------------------------------------------
@@ -318,6 +476,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     if (_disposed) return;
 
     final lec = r.lecture;
+    _courseId = lec.courseId;
     _title = lec.title;
     _isHost = r.isHost;
     _isStreamFlag = lec.type == LectureType.stream;
@@ -497,6 +656,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     _signalingReady = true;
 
     socket.on('connect', (_) {
+      if (!mounted) return;
       if (_status == _Status.live && !_disposed) {
         socket.emit('join-room', {'roomName': _roomName});
         toast.info('Reconnecting to classroom...');
@@ -504,12 +664,14 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('join-approved', (data) {
+      if (!mounted) return;
       final m = _asMap(data);
       if (_status == _Status.live) {
         _clearAllPeers();
       }
       if (Platform.isAndroid) {
         Permission.notification.request().then((_) {
+          if (!mounted) return;
           _screenShareChannel.invokeMethod('startMeetingService').catchError((_) {});
         }).catchError((_) {});
       }
@@ -519,9 +681,14 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         'micOn': _micOn,
         'camOn': _camOn,
         'isScreenSharing': _isScreenSharing,
+        'isRecording': _isRecording,
       });
       _safeSetState(() {
         _status = _Status.live;
+        _isRecording = m['isRecording'] == true;
+        _recordingStartedAt = m['recordingStartedAt'] != null
+            ? _asInt(m['recordingStartedAt'], 0)
+            : null;
         if (m['interactiveLimit'] != null) {
           _interactiveLimit = _asInt(m['interactiveLimit'], _interactiveLimit);
         }
@@ -531,6 +698,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       });
     });
     socket.on('room-limits-updated', (data) {
+      if (!mounted) return;
       final m = _asMap(data);
       _safeSetState(() {
         if (m['interactiveLimit'] != null) {
@@ -542,6 +710,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       });
     });
     socket.on('join-denied', (data) {
+      if (!mounted) return;
       _cleanup();
       _safeSetState(() {
         _status = _Status.denied;
@@ -550,6 +719,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('waiting-room-update', (data) {
+      if (!mounted) return;
       final users = (_asMap(data)['users'] as List? ?? []);
       _safeSetState(() {
         _waitingUsers = users
@@ -563,14 +733,19 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('waiting-room', (data) {
+      if (!mounted) return;
       final msg = (_asMap(data)['reason'] ?? 'Waiting for host to admit you...').toString();
       _safeSetState(() {
         _status = _Status.waiting;
         _deniedReason = msg;
       });
       socket.emit('join-waiting-room', {'roomName': _roomName});
-      socket.on('user-admitted', (_) => _leaveWaitingAndConnect());
+      socket.on('user-admitted', (_) {
+        if (!mounted) return;
+        _leaveWaitingAndConnect();
+      });
       socket.on('user-rejected', (_) {
+        if (!mounted) return;
         socket.emit('leave-waiting-room', {'roomName': _roomName});
         socket.off('waiting-room-update');
         socket.off('user-admitted');
@@ -583,18 +758,20 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('user-connected', (data) async {
+      if (!mounted) return;
       final m = _asMap(data);
       final socketId = (m['userId'] ?? '').toString();
       final dbUserId = (m['dbUserId'] ?? '').toString();
       final name = (m['displayName'] ?? 'Guest').toString();
       final remoteHost = m['isHost'] == true;
       final isSharing = m['isScreenSharing'] == true;
+      final isBot = m['isRecorderBot'] == true;
 
       // Only show "joined" toast for genuinely new participants.
       // Tab-switches and screen-share renegotiations re-trigger user-connected
       // for the same person — suppress those by checking existing peers.
       final alreadyKnown = _peers.any((p) => p.socketId == socketId);
-      if (!alreadyKnown) {
+      if (!alreadyKnown && !isBot) {
         if (isSharing) {
           toast.info('$name is screen sharing');
         } else {
@@ -608,8 +785,9 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         'micOn': _micOn,
         'camOn': _camOn,
         'isScreenSharing': _isScreenSharing,
+        'isRecording': _isRecording,
       });
-      final pc = await _createPeer(dbUserId, socketId, name, remoteHost);
+      final pc = await _createPeer(dbUserId, socketId, name, remoteHost, isBot: isBot);
       final offer = await pc.createOffer(
           {'offerToReceiveAudio': true, 'offerToReceiveVideo': true});
       await pc.setLocalDescription(offer);
@@ -620,14 +798,16 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('webrtc-offer', (data) async {
+      if (!mounted) return;
       final m = _asMap(data);
       final sender = (m['sender'] ?? '').toString();
       final dbUserId = (m['dbUserId'] ?? '').toString();
       final name = (m['displayName'] ?? 'Guest').toString();
       final remoteHost = m['isHost'] == true;
       final offer = _asMap(m['offer']);
+      final isBot = m['isRecorderBot'] == true;
       final pc = _peerConns[sender] ??
-          await _createPeer(dbUserId, sender, name, remoteHost);
+          await _createPeer(dbUserId, sender, name, remoteHost, isBot: isBot);
       await pc.setRemoteDescription(
           RTCSessionDescription(offer['sdp']?.toString(),
               offer['type']?.toString()));
@@ -650,6 +830,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('webrtc-answer', (data) async {
+      if (!mounted) return;
       final m = _asMap(data);
       final sender = (m['sender'] ?? '').toString();
       final answer = _asMap(m['answer']);
@@ -671,6 +852,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('webrtc-candidate', (data) async {
+      if (!mounted) return;
       final m = _asMap(data);
       final sender = (m['sender'] ?? '').toString();
       final c = _asMap(m['candidate']);
@@ -696,6 +878,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('user-disconnected', (data) async {
+      if (!mounted) return;
       final userId = (_asMap(data)['userId'] ?? '').toString();
       final idx = _peers.indexWhere((p) => p.id == userId);
       if (idx >= 0) toast.info('${_peers[idx].displayName} left');
@@ -704,6 +887,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     });
 
     socket.on('chat-history', (data) {
+      if (!mounted) return;
       final list = (_asMap(data)['messages'] as List? ?? []);
       _safeSetState(() {
         _messages
@@ -713,6 +897,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       _scrollChat();
     });
     socket.on('chat-message', (data) {
+      if (!mounted) return;
       final m = _asMap(data);
       final msg = _ChatMsg.fromMap(m);
       _safeSetState(() => _messages.add(msg));
@@ -728,12 +913,15 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       }
     });
     socket.on('chat-error', (data) {
+      if (!mounted) return;
       toast.error((_asMap(data)['message'] ?? 'Chat error').toString());
     });
     socket.on('reaction', (data) {
+      if (!mounted) return;
       _spawnReaction((_asMap(data)['emoji'] ?? '').toString());
     });
     socket.on('reactions-toggled', (data) {
+      if (!mounted) return;
       final disabled = _asMap(data)['disabled'] == true;
       _safeSetState(() => _reactionsDisabled = disabled);
       toast.info(disabled
@@ -741,20 +929,28 @@ class _LiveClassRoomState extends State<LiveClassRoom>
           : 'Reactions have been enabled by the host.');
     });
     socket.on('media-state', (data) {
+      if (!mounted) return;
       final m = _asMap(data);
       final userId = (m['userId'] ?? '').toString();
-      final wasSharing = _peers
-          .firstWhere((p) => p.id == userId,
-              orElse: () => _RemotePeer(
-                  id: '', socketId: '', displayName: '', isHost: false,
-                  renderer: RTCVideoRenderer()))
-          .isScreenSharing;
+      final peer = _peers.firstWhere((p) => p.id == userId,
+          orElse: () => _RemotePeer(
+              id: '', socketId: '', displayName: '', isHost: false,
+              renderer: RTCVideoRenderer()));
+      final wasSharing = peer.isScreenSharing;
       final nowSharing = m['isScreenSharing'] == true;
+      final nowRecording = m['isRecording'] == true;
+
+      if (peer.isHost) {
+        _safeSetState(() {
+          _isRecording = nowRecording;
+        });
+      }
 
       _updatePeer(userId, (p) {
         p.micOn = m['micOn'] == true;
         p.camOn = m['camOn'] == true;
         p.isScreenSharing = nowSharing;
+        p.isRecording = nowRecording;
       });
 
       // Announce screen share start/stop to the room
@@ -776,19 +972,80 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         }
       }
     });
+    socket.on('recording-started', (data) {
+      if (!mounted) return;
+      final m = _asMap(data);
+      _safeSetState(() {
+        _isRecording = true;
+        _recordingStartedAt = m['startedAt'] != null
+            ? _asInt(m['startedAt'], 0)
+            : DateTime.now().millisecondsSinceEpoch;
+      });
+      toast.info('● REC: This session is being recorded.');
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger != null) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: const Text('Recording started. By staying, you consent to being recorded.'),
+            action: SnackBarAction(label: 'Got it', onPressed: () {}),
+          ),
+        );
+      }
+    });
+    socket.on('recording-stopped', (_) {
+      if (!mounted) return;
+      _safeSetState(() {
+        _isRecording = false;
+        _recordingStartedAt = null;
+      });
+      toast.success('Recording will be available shortly.');
+    });
+    socket.on('recording-ready', (data) {
+      if (!mounted) return;
+      final m = _asMap(data);
+      final url = (m['cloudinaryUrl'] ?? '').toString();
+      SoundService.playNotification();
+      toast.success('Recording is ready!');
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger != null) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text('Recording available: $url'),
+            action: SnackBarAction(label: 'Copy Link', onPressed: () {
+              Clipboard.setData(ClipboardData(text: url));
+            }),
+          ),
+        );
+      }
+      if (_isHost && url.isNotEmpty) {
+        _autoDownloadRecording(url);
+      }
+    });
+    socket.on('recording-failed', (data) {
+      if (!mounted) return;
+      final m = _asMap(data);
+      final reason = (m['reason'] ?? 'Unknown error').toString();
+      if (_isHost) {
+        toast.error('Recording failed: $reason');
+      }
+    });
     socket.on('hand-raised', (data) {
+      if (!mounted) return;
       _updatePeer((_asMap(data)['userId'] ?? '').toString(),
           (p) => p.handRaised = true);
     });
     socket.on('hand-lowered', (data) {
+      if (!mounted) return;
       _updatePeer((_asMap(data)['userId'] ?? '').toString(),
           (p) => p.handRaised = false);
     });
     socket.on('class-ended', (_) {
+      if (!mounted) return;
       toast.info('The session has been ended.');
       _leave();
     });
     socket.on('user-kicked', (data) {
+      if (!mounted) return;
       if ((_asMap(data)['dbUserId'] ?? '').toString() == _user?.id) {
         _cleanup();
         _safeSetState(() {
@@ -798,17 +1055,20 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       }
     });
     socket.on('user-muted', (data) {
+      if (!mounted) return;
       final m = _asMap(data);
       if ((m['dbUserId'] ?? '').toString() == _user?.id) {
         toast.error('You have been muted by the host.');
       }
     });
     socket.on('user-unmuted', (data) {
+      if (!mounted) return;
       if ((_asMap(data)['dbUserId'] ?? '').toString() == _user?.id) {
         toast.success('You have been unmuted by the host.');
       }
     });
     socket.on('force-mute', (data) {
+      if (!mounted) return;
       if (!_isHost) {
         final isGlobal = _asMap(data)['global'] == true;
         _safeSetState(() {
@@ -821,6 +1081,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
           'micOn': false,
           'camOn': _camOn,
           'isScreenSharing': _isScreenSharing,
+          'isRecording': _isRecording,
         });
         toast.error(isGlobal
             ? 'The host has muted everyone.'
@@ -828,12 +1089,14 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       }
     });
     socket.on('mics-unlocked', (_) {
+      if (!mounted) return;
       if (!_isHost) {
         _safeSetState(() => _micLocked = false);
         toast.success('The host has unlocked microphones.');
       }
     });
     socket.on('force-cam-off', (_) {
+      if (!mounted) return;
       if (!_isHost) {
         _safeSetState(() {
           _camLocked = true;
@@ -845,11 +1108,13 @@ class _LiveClassRoomState extends State<LiveClassRoom>
           'micOn': _micOn,
           'camOn': false,
           'isScreenSharing': _isScreenSharing,
+          'isRecording': _isRecording,
         });
         toast.error('The host has turned off your camera.');
       }
     });
     socket.on('device-response', (data) {
+      if (!mounted) return;
       final m = _asMap(data);
       final type = (m['type'] ?? '').toString();
       final approved = m['approved'] == true;
@@ -868,6 +1133,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
             'micOn': true,
             'camOn': _camOn,
             'isScreenSharing': _isScreenSharing,
+            'isRecording': _isRecording,
           });
         } else if (type == 'cam') {
           _safeSetState(() {
@@ -880,20 +1146,32 @@ class _LiveClassRoomState extends State<LiveClassRoom>
             'micOn': _micOn,
             'camOn': true,
             'isScreenSharing': _isScreenSharing,
+            'isRecording': _isRecording,
           });
         } else if (type == 'record') {
-          // _toggleRecording is async; fire-and-forget is safe here since this
-          // runs inside a synchronous socket event callback.
-          () async { await _toggleRecording(true); }();
+          () async {
+            if (!mounted) return;
+            await _toggleRecording(true);
+          }();
         }
       } else {
         toast.error('Host denied your $label request.');
       }
     });
-    socket.on('mic-request', (data) => _enqueueDeviceReq('mic', data));
-    socket.on('cam-request', (data) => _enqueueDeviceReq('cam', data));
-    socket.on('record-request', (data) => _enqueueDeviceReq('record', data));
+    socket.on('mic-request', (data) {
+      if (!mounted) return;
+      _enqueueDeviceReq('mic', data);
+    });
+    socket.on('cam-request', (data) {
+      if (!mounted) return;
+      _enqueueDeviceReq('cam', data);
+    });
+    socket.on('record-request', (data) {
+      if (!mounted) return;
+      _enqueueDeviceReq('record', data);
+    });
     socket.on('screen-share-request', (data) {
+      if (!mounted) return;
       final m = _asMap(data);
       _safeSetState(() {
         _screenShareReq = _DeviceReq(
@@ -905,6 +1183,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       _maybeShowRequests();
     });
     socket.on('screen-share-response', (data) {
+      if (!mounted) return;
       if (_asMap(data)['approved'] == true) {
         toast.success('Screen share approved! Select what to share.');
         _startScreenShare();
@@ -912,28 +1191,65 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         toast.error('Screen share request was denied by the host.');
       }
     });
+
+    socket.on('poll:launch', (data) {
+      if (!mounted) return;
+      final m = _asMap(data);
+      final question = (m['question'] ?? '').toString();
+      final options = List<String>.from(m['options'] ?? []);
+      _safeSetState(() {
+        _activeQuestion = question;
+        _quizOptions = options;
+        _quizVotes = List<int>.filled(options.length, 0);
+        _activeQuizLaunched = true;
+        _studentSubmitted = false;
+        _selectedStudentAnswer = null;
+      });
+      toast.success('Teacher launched a new quiz/poll!');
+    });
+
+    socket.on('poll:vote', (data) {
+      final m = _asMap(data);
+      final idx = m['optionIndex'] as int? ?? 0;
+      _safeSetState(() {
+        if (idx >= 0 && idx < _quizVotes.length) {
+          _quizVotes[idx]++;
+        }
+      });
+    });
+
+    socket.on('poll:end', (_) {
+      _safeSetState(() {
+        _activeQuizLaunched = false;
+        _studentSubmitted = false;
+        _selectedStudentAnswer = null;
+      });
+      toast.info('Teacher has ended the quiz.');
+    });
   }
 
   // ---------------------------------------------------------------
   // Peer connection helpers
   // ---------------------------------------------------------------
   Future<RTCPeerConnection> _createPeer(
-      String remoteId, String socketId, String displayName, bool remoteHost) async {
+      String remoteId, String socketId, String displayName, bool remoteHost, {bool isBot = false}) async {
     final existing = _peerConns[socketId];
     if (existing != null) return existing;
 
-    final renderer = RTCVideoRenderer();
-    await renderer.initialize();
-    final peer = _RemotePeer(
-      id: remoteId,
-      socketId: socketId,
-      displayName: displayName,
-      isHost: remoteHost,
-      renderer: renderer,
-    );
-    _safeSetState(() {
-      if (!_peers.any((p) => p.socketId == socketId)) _peers.add(peer);
-    });
+    if (!isBot) {
+      final renderer = RTCVideoRenderer();
+      await renderer.initialize();
+      final peer = _RemotePeer(
+        id: remoteId,
+        socketId: socketId,
+        displayName: displayName,
+        isHost: remoteHost,
+        renderer: renderer,
+      );
+      _safeSetState(() {
+        if (!_peers.any((p) => p.socketId == socketId)) _peers.add(peer);
+      });
+    }
 
     final pc = await createPeerConnection(_rtcConfig);
 
@@ -963,6 +1279,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     };
 
     pc.onAddStream = (MediaStream stream) {
+      if (isBot) return;
       _updatePeer(socketId, (p) {
         p.stream = stream;
         p.renderer.srcObject = stream;
@@ -971,6 +1288,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     };
 
     pc.onTrack = (RTCTrackEvent e) {
+      if (isBot) return;
       if (e.streams.isNotEmpty) {
         final stream = e.streams.first;
         _updatePeer(socketId, (p) {
@@ -1063,7 +1381,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         // Enforce the mic status directly on the remote peer's audio tracks
         final audioTracks = peer.stream?.getAudioTracks();
         if (audioTracks != null) {
-          final isMuted = peer.micOn == false;
+          final isMuted = peer.micOn != true;
           for (final t in audioTracks) {
             t.enabled = !isMuted;
           }
@@ -1107,7 +1425,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     await _stopStream(_screenStream);
     _screenStream = null;
     for (final ev in const [
-      'join-approved', 'join-denied', 'user-connected', 'webrtc-offer',
+      'connect', 'join-approved', 'join-denied', 'user-connected', 'webrtc-offer',
       'webrtc-answer', 'webrtc-candidate', 'user-disconnected', 'chat-history',
       'chat-message', 'chat-error', 'reaction', 'reactions-toggled',
       'media-state', 'hand-raised', 'hand-lowered', 'class-ended', 'user-kicked',
@@ -1115,7 +1433,8 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       'force-cam-off', 'device-response', 'mic-request', 'cam-request',
       'record-request', 'screen-share-request', 'screen-share-response',
       'waiting-room-update', 'class-started', 'user-admitted', 'user-rejected',
-      'room-limits-updated',
+      'room-limits-updated', 'recording-started', 'recording-stopped',
+      'recording-ready', 'recording-failed',
     ]) {
       socket.off(ev);
     }
@@ -1176,6 +1495,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       'micOn': next,
       'camOn': _camOn,
       'isScreenSharing': _isScreenSharing,
+      'isRecording': _isRecording,
     });
   }
 
@@ -1194,6 +1514,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       'micOn': _micOn,
       'camOn': next,
       'isScreenSharing': _isScreenSharing,
+      'isRecording': _isRecording,
     });
   }
 
@@ -1287,6 +1608,10 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         _localStream?.getVideoTracks().forEach((t) => t.enabled = false);
       }
 
+      if (Platform.isAndroid) {
+        await _screenShareChannel.invokeMethod('startScreenShareService');
+      }
+
       final isMobile = Platform.isAndroid || Platform.isIOS;
       final targetWidth = isMobile ? 720 : 1280;
       final targetHeight = isMobile ? 1280 : 720;
@@ -1323,6 +1648,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         'micOn': _micOn,
         'camOn': false, // cam is always off during screen share
         'isScreenSharing': true,
+        'isRecording': _isRecording,
       });
       // Replace existing video sender OR add a new one if camera was off
       // Snapshot peer connections to avoid concurrent modification during async
@@ -1350,6 +1676,11 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         _localStream?.getVideoTracks().forEach((t) => t.enabled = true);
       }
       toast.error('Could not share screen');
+      if (Platform.isAndroid) {
+        try {
+          await _screenShareChannel.invokeMethod('stopScreenShareService');
+        } catch (_) {}
+      }
     }
   }
 
@@ -1390,7 +1721,13 @@ class _LiveClassRoomState extends State<LiveClassRoom>
       'micOn': _micOn,
       'camOn': _camWasOnBeforeScreenShare, // report restored state
       'isScreenSharing': false,
+      'isRecording': _isRecording,
     });
+    if (Platform.isAndroid) {
+      try {
+        await _screenShareChannel.invokeMethod('stopScreenShareService');
+      } catch (_) {}
+    }
   }
 
 
@@ -1418,200 +1755,72 @@ class _LiveClassRoomState extends State<LiveClassRoom>
   }
 
   Future<void> _toggleRecording([bool force = false]) async {
-    final isMobile = Platform.isAndroid || Platform.isIOS;
-    final targetWidth = isMobile ? 720 : 1280;
-    final targetHeight = isMobile ? 1280 : 720;
-
-    // Non-host students must request permission first
-    if (!_isHost && !_isRecording && !force) {
-      toast.info('Requesting host permission to record...');
-      socket.emit('record-request', {'roomName': _roomName});
+    if (!_isHost) {
+      toast.error('Only the host/teacher can record.');
       return;
     }
 
     if (!_isRecording) {
-      // ── START RECORDING ─────────────────────────────────────────
+      if (_recordingStarting) return;
+      _recordingStarting = true;
       try {
-        // Request storage permission — handle Android 9 (API 28) explicitly
-        if (Platform.isAndroid) {
-          bool storageOk = false;
-
-          // Android 9 and below require WRITE_EXTERNAL_STORAGE
-          final writeStatus = await Permission.storage.request();
-          if (writeStatus.isGranted || writeStatus.isLimited) {
-            storageOk = true;
-          } else {
-            // Android 13+ (API 33+): Permission.storage is deprecated.
-            // Try videos permission instead.
-            final videoStatus = await Permission.videos.request();
-            if (videoStatus.isGranted || videoStatus.isLimited) {
-              storageOk = true;
-            }
-          }
-
-          if (!storageOk) {
-            toast.error('Storage permission is required to save recordings.');
-            return;
-          }
-        }
-
-        // Capture screen: on Android 9 (API 28) getDisplayMedia is unreliable;
-        // detect by checking if screenStream is available or use local stream.
-        MediaStream? stream = _screenStream;
-        if (stream == null) {
-          // On Android 9 and below, getDisplayMedia is not supported reliably.
-          // Instead, fall through to record the local camera+mic stream.
-          bool useDisplayMedia = true;
-          if (Platform.isAndroid) {
-            try {
-              // Try to detect API level via a quick getDisplayMedia call with
-              // a short timeout — if it throws immediately we're on older Android.
-              final testFuture = navigator.mediaDevices.getDisplayMedia({
-                'video': true,
-                'audio': false,
-              });
-              stream = await testFuture.timeout(
-                const Duration(seconds: 8),
-                onTimeout: () => throw Exception('timeout'),
-              );
-              useDisplayMedia = false; // succeeded
-              _tempRecordStream = stream;
-            } catch (e) {
-              useDisplayMedia = false;
-              stream = null; // will fall back below
-            }
-          }
-
-          if (stream == null && useDisplayMedia) {
-            try {
-              stream = await navigator.mediaDevices.getDisplayMedia({
-                'video': {
-                  'mandatory': {
-                    'width': targetWidth,
-                    'height': targetHeight,
-                    'maxFrameRate': 15,
-                  },
-                },
-                'audio': false,
-              });
-              _tempRecordStream = stream;
-            } catch (_) {}
-          }
-
-          // Fallback: record the local camera/mic stream directly
-          if (stream == null) {
-            stream = _localStream;
-            if (stream == null) {
-              toast.error('No media stream available to record.');
-              return;
-            }
-            toast.info('Recording camera/microphone stream.');
-          }
-        }
-
-        final extDir = await getExternalStorageDirectory();
-        final dir = extDir ?? await getTemporaryDirectory();
-        final ts = DateTime.now().millisecondsSinceEpoch;
-        final path = '${dir.path}/edumeet_rec_$ts.mp4';
-
-        final recorder = MediaRecorder();
-        final videoTracks = stream.getVideoTracks();
-        // audioChannel INPUT routes the microphone and speaker audio into the recording
-        await recorder.start(
-          path,
-          videoTrack: videoTracks.isNotEmpty ? videoTracks.first : null,
-          audioChannel: RecorderAudioChannel.INPUT,
-        );
-
-        _mediaRecorder = recorder;
-        _safeSetState(() {
-          _isRecording = true;
-          _recordingFilePath = path;
+        socket.emit('recording-start', {
+          'roomName': _roomName,
+          'lectureId': widget.lectureId,
+          'courseId': _courseId,
+          'sessionType': _isStreamFlag ? 'livestream' : 'interactive',
         });
-        toast.success('Recording started');
       } catch (e) {
         toast.error('Could not start recording: $e');
+      } finally {
+        _recordingStarting = false;
       }
     } else {
-      // ── STOP RECORDING & SAVE TO GALLERY ────────────────────────
-      await _stopAndSaveRecording();
+      socket.emit('recording-stop', {
+        'roomName': _roomName,
+      });
     }
   }
 
-  /// Stops the active MediaRecorder and saves the file to the device gallery.
-  /// Safe to call even if no recording is active.
-  Future<void> _stopAndSaveRecording() async {
-    if (!_isRecording && _mediaRecorder == null) return;
-    _safeSetState(() => _isRecording = false);
-
+  Future<void> _autoDownloadRecording(String url) async {
+    toast.info('Auto-downloading recording in background...');
     try {
-      await _mediaRecorder?.stop();
-    } catch (_) {}
-    _mediaRecorder = null;
+      final tempDir = await getTemporaryDirectory();
+      final fileName = 'Recording_${DateTime.now().millisecondsSinceEpoch}.mp4';
+      final savePath = '${tempDir.path}/$fileName';
 
-    final tempStream = _tempRecordStream;
-    _tempRecordStream = null;
-    if (tempStream != null) {
-      for (final t in tempStream.getTracks()) {
-        try { await t.stop(); } catch (_) {}
-      }
-      try { await tempStream.dispose(); } catch (_) {}
-    }
+      await Dio().download(url, savePath);
 
-    final filePath = _recordingFilePath;
-    _recordingFilePath = null;
+      final result = await SaverGallery.saveFile(
+        filePath: savePath,
+        fileName: fileName,
+        androidRelativePath: 'Movies/EduMeet Recordings',
+        skipIfExists: false,
+      );
 
-    if (filePath == null) return;
-
-    try {
-      final file = File(filePath);
-      if (!await file.exists()) {
-        toast.error('Recording file not found.');
-        return;
-      }
-      final fileLength = await file.length();
-      if (fileLength == 0) {
-        toast.error('Recording failed: captured file is empty (0 bytes).');
-        try { await file.delete(); } catch (_) {}
-        return;
-      }
-
-      final fileName =
-          'EduMeet_${DateTime.now().millisecondsSinceEpoch}.mp4';
-
-      try {
-        await SaverGallery.saveFile(
-          filePath: filePath,
-          fileName: fileName,
-          androidRelativePath: 'Movies/EduMeet',
-          skipIfExists: false,
-        );
-      } catch (e) {
-        if (Platform.isAndroid) {
-          final moviesDir = Directory('/storage/emulated/0/Movies');
-          if (await moviesDir.exists()) {
-            await file.copy('${moviesDir.path}/$fileName');
-          } else {
-            final downloadDir = Directory('/storage/emulated/0/Download');
-            if (await downloadDir.exists()) {
-              await file.copy('${downloadDir.path}/$fileName');
-            } else {
-              rethrow;
-            }
-          }
+      if (mounted) {
+        if (result.isSuccess == true) {
+          toast.success('Recording saved to your device gallery! 🎬');
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: const Text('Recording saved to your device gallery!'),
+              action: SnackBarAction(
+                label: 'Share',
+                onPressed: () {
+                  Share.shareXFiles([XFile(savePath)], text: 'Lecture Recording');
+                },
+              ),
+            ),
+          );
         } else {
-          rethrow;
+          toast.error('Failed to auto-save recording to gallery.');
         }
       }
-
-      toast.success('Recording saved to gallery 🎬');
-
-      // Clean up temp file
-      try {
-        await file.delete();
-      } catch (_) {}
     } catch (e) {
-      toast.error('Could not save recording: $e');
+      debugPrint('[AutoDownload Error] $e');
+      if (mounted) {
+        toast.error('Auto-download failed: $e');
+      }
     }
   }
 
@@ -1631,9 +1840,8 @@ class _LiveClassRoomState extends State<LiveClassRoom>
   }
 
   Future<void> _leave() async {
-    // Auto-save any active recording before leaving so no footage is lost
-    if (_isRecording || _mediaRecorder != null) {
-      await _stopAndSaveRecording();
+    if (_isRecording && _isHost) {
+      socket.emit('recording-stop', {'roomName': _roomName});
     }
     if (!_isHost) {
       final hasHost = _peers.any((p) => p.isHost);
@@ -1791,32 +1999,98 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         canPop: false,
         onPopInvokedWithResult: (didPop, _) async {
           if (didPop) return; // already handled
-          // Show a confirmation dialog so back-press doesn't background the app
-          final leave = await showDialog<bool>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              backgroundColor: const Color(0xFF1E293B),
-              title: const Text('Leave session?',
-                  style: TextStyle(color: Colors.white)),
-              content: const Text(
-                  'Are you sure you want to leave the classroom?',
-                  style: TextStyle(color: Colors.white70)),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(false),
-                  child: const Text('Stay',
-                      style: TextStyle(color: Colors.white60)),
+          if (_isLeaveDialogShowing) return;
+          _isLeaveDialogShowing = true;
+          try {
+            if (_isHost) {
+              if (_lectureType == LectureType.stream) {
+                // Stream Host dialog
+                final choice = await showDialog<String>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    backgroundColor: const Color(0xFF1E293B),
+                    title: const Text('End Stream?', style: TextStyle(color: Colors.white)),
+                    content: const Text(
+                      'Are you sure you want to end the stream for everyone?',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, 'cancel'),
+                        child: const Text('Stay', style: TextStyle(color: Colors.white60)),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, 'end'),
+                        child: const Text('End stream for everyone', style: TextStyle(color: Color(0xFFEF4444))),
+                      ),
+                    ],
+                  ),
+                );
+                if (choice == 'end' && mounted) {
+                  await _endForAll();
+                }
+              } else {
+                // Interactive Host dialog
+                final choice = await showDialog<String>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    backgroundColor: const Color(0xFF1E293B),
+                    title: const Text('End or leave the class?', style: TextStyle(color: Colors.white)),
+                    content: const Text(
+                      'You are the host. Do you want to just leave the meeting, or end the class for everyone?',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, 'cancel'),
+                        child: const Text('Stay', style: TextStyle(color: Colors.white60)),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, 'leave'),
+                        child: const Text('Leave Meeting', style: TextStyle(color: Colors.white)),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, 'end'),
+                        child: const Text('End for All', style: TextStyle(color: Color(0xFFEF4444))),
+                      ),
+                    ],
+                  ),
+                );
+                if (choice == 'leave' && mounted) {
+                  await _leave();
+                } else if (choice == 'end' && mounted) {
+                  await _endForAll();
+                }
+              }
+            } else {
+              // Participant dialog
+              final leave = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  backgroundColor: const Color(0xFF1E293B),
+                  title: const Text('Leave this live class?', style: TextStyle(color: Colors.white)),
+                  content: const Text(
+                    'Are you sure you want to leave the classroom?',
+                    style: TextStyle(color: Colors.white70),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text('Stay', style: TextStyle(color: Colors.white60)),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Text('Leave', style: TextStyle(color: Color(0xFFEF4444))),
+                    ),
+                  ],
                 ),
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(true),
-                  child: const Text('Leave',
-                      style: TextStyle(color: Color(0xFFEF4444))),
-                ),
-              ],
-            ),
-          );
-          if (leave == true && mounted) {
-            _leave();
+              );
+              if (leave == true && mounted) {
+                await _leave();
+              }
+            }
+          } finally {
+            _isLeaveDialogShowing = false;
           }
         },
         child: page,
@@ -2015,7 +2289,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         _peers.where((p) => !isStreamMode || p.isHost).toList();
     final isPortrait = MediaQuery.of(context).orientation == Orientation.portrait;
 
-    final showControls = _controlsVisible || _showChat;
+    final showControls = _controlsVisible && !_showChat;
     final disableAnimations = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 
     return Scaffold(
@@ -2024,7 +2298,8 @@ class _LiveClassRoomState extends State<LiveClassRoom>
         child: MouseRegion(
           onHover: (_) => _resetControlsTimer(),
           child: GestureDetector(
-            onTapDown: (_) => _resetControlsTimer(),
+            onTap: _toggleControls,
+            behavior: HitTestBehavior.translucent,
             child: Stack(
               children: [
                 Column(
@@ -2075,20 +2350,10 @@ class _LiveClassRoomState extends State<LiveClassRoom>
                                       child: _chatPanel(),
                                     ),
                                   ),
-                                if (_showPollPanel)
-                                  SizedBox(
-                                    width: 300,
-                                    child: DecoratedBox(
-                                      decoration: const BoxDecoration(
-                                        border: Border(
-                                            left: BorderSide(color: AppColors.line))),
-                                      child: _pollPanel(),
-                                    ),
-                                  ),
                               ],
                             ),
                     ),
-                    const SizedBox(height: 80),
+                    if (!_showChat) const SizedBox(height: 80),
                   ],
                 ),
                 Positioned(
@@ -2146,6 +2411,8 @@ class _LiveClassRoomState extends State<LiveClassRoom>
                       ),
                     ),
                   ),
+                _buildFloatingNotesButton(),
+                _buildFloatingNotes(),
               ],
             ),
           ),
@@ -2445,7 +2712,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     return _Tile(
       label: remoteLabel,
       isHost: p.isHost,
-      micOn: p.micOn != false,
+      micOn: p.micOn == true,
       camOn: camOn,
       handRaised: p.handRaised,
       isPinned: _pinnedUser == p.id,
@@ -2536,6 +2803,35 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     );
   }
 
+  Widget _recordingBadge() {
+    if (!_isRecording || _recordingStartedAt == null) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.4),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.red.withOpacity(0.5), width: 1),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const BlinkingDot(),
+          const SizedBox(width: 6),
+          const Text(
+            'REC',
+            style: TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.bold,
+              fontSize: 12,
+            ),
+          ),
+          const SizedBox(width: 6),
+          RecordingTimerWidget(startedAtMs: _recordingStartedAt!),
+        ],
+      ),
+    );
+  }
+
   // ---- Headers ----
   Widget _roomHeader(
       {required String tag, required Color tagColor, Widget? trailing}) {
@@ -2550,7 +2846,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
           _pulseTag(tag, tagColor),
           if (_isRecording) ...[
             const SizedBox(width: 8),
-            _pulseTag('REC', AppColors.red500),
+            _recordingBadge(),
           ],
           const SizedBox(width: 12),
           Expanded(
@@ -2577,7 +2873,7 @@ class _LiveClassRoomState extends State<LiveClassRoom>
           _pulseTag(isStreamMode ? 'STREAMING' : 'LIVE', AppColors.red500),
           if (_isRecording) ...[
             const SizedBox(width: 8),
-            _pulseTag('REC', AppColors.red500),
+            _recordingBadge(),
           ],
           const SizedBox(width: 12),
           Expanded(
@@ -2681,8 +2977,8 @@ class _LiveClassRoomState extends State<LiveClassRoom>
                           toast.success('Muted ${p.displayName}');
                       },
                       icon: Icon(
-                          p.micOn != false ? Icons.mic : Icons.mic_off,
-                          color: p.micOn != false
+                          p.micOn == true ? Icons.mic : Icons.mic_off,
+                          color: p.micOn == true
                               ? AppColors.ink600
                               : AppColors.red500),
                     ),
@@ -2862,14 +3158,14 @@ class _LiveClassRoomState extends State<LiveClassRoom>
           _showChat, Icons.chat_bubble_outline, Icons.chat_bubble, 'Chat', () {
         _safeSetState(() {
           _showChat = !_showChat;
-          if (_showChat) _showPollPanel = false;
+          if (_showChat) _showNotesPanel = false;
         });
       }));
       children.add(_miniControl(
-          _showPollPanel, Icons.poll_outlined, Icons.poll, 'Poll', () {
+          _showNotesPanel, Icons.note_alt_outlined, Icons.note_alt, 'Notes', () {
         _safeSetState(() {
-          _showPollPanel = !_showPollPanel;
-          if (_showPollPanel) _showChat = false;
+          _showNotesPanel = !_showNotesPanel;
+          if (_showNotesPanel) _showChat = false;
         });
       }));
       if (_isHost) {
@@ -2967,13 +3263,16 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     final topPadding = mediaQuery.viewPadding.top;
     final bottomPadding = mediaQuery.viewPadding.bottom;
 
-    // Calculate available space in the primary Column
-    final mainAvailableHeight = screenHeight - keyboardHeight - topPadding - bottomPadding - 110;
+    // Shrink the reserved video space when the keyboard is open to give the chat panel more room
+    final double reservedVideoHeight = keyboardHeight > 0 ? 80.0 : 180.0;
 
-    // Reserve at least 180px for the video so we never overflow
-    final maxChatH = (mainAvailableHeight - 180.0).clamp(180.0, 450.0);
-    // Allow chat height to shrink down if viewport is heavily restricted
-    final minChatH = 180.0.clamp(120.0, maxChatH);
+    // Calculate available space in the primary Column
+    // (Subtracting 50 instead of 110 because controls are hidden when chat is open)
+    final mainAvailableHeight = screenHeight - keyboardHeight - topPadding - bottomPadding - 50.0;
+
+    final maxChatH = (mainAvailableHeight - reservedVideoHeight).clamp(180.0, 450.0);
+    // Allow chat height to shrink down to 120.0 to prevent layout overflows on small devices
+    final minChatH = 120.0.clamp(100.0, maxChatH);
 
     final displayHeight = _chatHeight.clamp(minChatH, maxChatH);
 
@@ -3236,296 +3535,231 @@ class _LiveClassRoomState extends State<LiveClassRoom>
     }
   }
 
-  Widget _pollPanel() {
+
+  Widget _buildFloatingNotesButton() {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final totalVotes = _quizVotes.reduce((a, b) => a + b);
+    final size = MediaQuery.of(context).size;
 
-    Widget header = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: AppColors.line)),
-      ),
-      child: Row(
-        children: [
-          const Text(
-            'Live Quiz & Polls',
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w700,
-              color: AppColors.primaryNavy,
-            ),
-          ),
-          const Spacer(),
-          IconButton(
-            icon: const Icon(Icons.close, size: 18),
-            onPressed: () => _safeSetState(() => _showPollPanel = false),
-          ),
-        ],
-      ),
-    );
-
-    Widget content;
-    if (_isHost) {
-      // Teacher controls
-      if (!_activeQuizLaunched) {
-        content = Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Launch a Poll',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.ink700),
-              ),
-              const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: isDark ? const Color(0xFF1E243A) : const Color(0xFFF8FAFF),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AppColors.line),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      _activeQuestion,
-                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
-                    ),
-                    const SizedBox(height: 8),
-                    for (int i = 0; i < _quizOptions.length; i++)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Text('${String.fromCharCode(65 + i)}) ${_quizOptions[i]}',
-                            style: const TextStyle(fontSize: 12, color: AppColors.ink500)),
-                      ),
-                  ],
-                ),
-              ),
-              const Spacer(),
-              AppButton(
-                fullWidth: true,
-                onPressed: () => _safeSetState(() => _activeQuizLaunched = true),
-                child: const Text('Launch Quiz to Class'),
-              ),
-            ],
-          ),
-        );
-      } else {
-        // Show live results to teacher
-        content = Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Live Results',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.green500)),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: AppColors.green500.withOpacity(0.15),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: const Text('Active', style: TextStyle(fontSize: 10, color: AppColors.green500, fontWeight: FontWeight.bold)),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Text(_activeQuestion, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-              const SizedBox(height: 16),
-              for (int i = 0; i < _quizOptions.length; i++) ...[
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text('${String.fromCharCode(65 + i)}) ${_quizOptions[i]}', style: const TextStyle(fontSize: 12)),
-                    Text('${_quizVotes[i]} votes', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    value: totalVotes == 0 ? 0 : _quizVotes[i] / totalVotes,
-                    minHeight: 6,
-                    backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFE2E8F0),
-                    valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF6366F1)),
-                  ),
-                ),
-                const SizedBox(height: 14),
-              ],
-              const Spacer(),
-              AppButton(
-                fullWidth: true,
-                variant: ButtonVariant.danger,
-                onPressed: () => _safeSetState(() {
-                  _activeQuizLaunched = false;
-                  _studentSubmitted = false;
-                  _selectedStudentAnswer = null;
-                }),
-                child: const Text('End Quiz'),
-              ),
-            ],
-          ),
-        );
-      }
-    } else {
-      // Student view
-      if (!_activeQuizLaunched) {
-        content = const Center(
-          child: Padding(
-            padding: EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.hourglass_empty_rounded, size: 36, color: AppColors.ink400),
-                SizedBox(height: 12),
-                Text(
-                  'Waiting for teacher to launch a quiz...',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: AppColors.ink500, fontSize: 13),
-                ),
-              ],
-            ),
-          ),
-        );
-      } else if (!_studentSubmitted) {
-        // Let student vote
-        content = Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Active Quiz',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF6366F1))),
-              const SizedBox(height: 12),
-              Text(_activeQuestion, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-              const SizedBox(height: 16),
-              for (int i = 0; i < _quizOptions.length; i++) ...[
-                InkWell(
-                  onTap: () => _safeSetState(() => _selectedStudentAnswer = i),
-                  borderRadius: BorderRadius.circular(10),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                    decoration: BoxDecoration(
-                      color: _selectedStudentAnswer == i
-                          ? const Color(0xFF6366F1).withOpacity(0.08)
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: _selectedStudentAnswer == i ? const Color(0xFF6366F1) : AppColors.line,
-                        width: 1.5,
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 20,
-                          height: 20,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: _selectedStudentAnswer == i ? const Color(0xFF6366F1) : AppColors.ink400,
-                              width: 1.5,
-                            ),
-                            color: _selectedStudentAnswer == i ? const Color(0xFF6366F1) : Colors.transparent,
-                          ),
-                          alignment: Alignment.center,
-                          child: _selectedStudentAnswer == i
-                              ? const Icon(Icons.check, size: 12, color: Colors.white)
-                              : null,
-                        ),
-                        const SizedBox(width: 12),
-                        Text(_quizOptions[i], style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-              ],
-              const Spacer(),
-              AppButton(
-                fullWidth: true,
-                onPressed: _selectedStudentAnswer == null
-                    ? null
-                    : () => _safeSetState(() {
-                          _studentSubmitted = true;
-                          _quizVotes[_selectedStudentAnswer!] += 1;
-                        }),
-                child: const Text('Submit Answer'),
-              ),
-            ],
-          ),
-        );
-      } else {
-        // Show results to student
-        content = Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.check_circle_rounded, color: AppColors.green500, size: 18),
-                  SizedBox(width: 8),
-                  Text('Answer Submitted!',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.green500)),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Text(_activeQuestion, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-              const SizedBox(height: 20),
-              for (int i = 0; i < _quizOptions.length; i++) ...[
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      '${_quizOptions[i]} ${i == _selectedStudentAnswer ? "(Your Choice)" : ""}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: i == _selectedStudentAnswer ? FontWeight.bold : FontWeight.normal,
-                        color: i == _selectedStudentAnswer ? const Color(0xFF6366F1) : AppColors.textPrimary,
-                      ),
-                    ),
-                    Text('${_quizVotes[i]} votes', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    value: totalVotes == 0 ? 0 : _quizVotes[i] / totalVotes,
-                    minHeight: 6,
-                    backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFE2E8F0),
-                    valueColor: AlwaysStoppedAnimation<Color>(
-                      i == _selectedStudentAnswer ? const Color(0xFF6366F1) : const Color(0xFF94A3B8),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 14),
-              ],
-              const Spacer(),
-              const Center(
-                child: Text(
-                  'Waiting for teacher to end the quiz.',
-                  style: TextStyle(fontSize: 11, color: AppColors.ink400),
-                ),
-              ),
-            ],
-          ),
-        );
-      }
+    // If not positioned initially, place it on the right side
+    if (!_notesButtonPositionedInitially) {
+      _notesButtonPosition = Offset(size.width - 68.0, size.height - 200.0);
+      _notesButtonPositionedInitially = true;
     }
 
-    return Container(
-      color: AppColors.surface,
-      child: Column(
-        children: [
-          header,
-          Expanded(child: content),
-        ],
+    // Ensure button stays on screen bounds
+    double maxX = (size.width - 60.0).clamp(0.0, size.width);
+    double maxY = (size.height - 120.0).clamp(0.0, size.height);
+    double x = _notesButtonPosition.dx.clamp(10.0, maxX);
+    double y = _notesButtonPosition.dy.clamp(60.0, maxY);
+    _notesButtonPosition = Offset(x, y);
+
+    return Positioned(
+      left: _notesButtonPosition.dx,
+      top: _notesButtonPosition.dy,
+      child: GestureDetector(
+        onPanUpdate: (details) {
+          _safeSetState(() {
+            _notesButtonPosition = Offset(
+              _notesButtonPosition.dx + details.delta.dx,
+              _notesButtonPosition.dy + details.delta.dy,
+            );
+          });
+        },
+        child: Material(
+          type: MaterialType.transparency,
+          child: Tooltip(
+            message: 'Class Notes',
+            child: FloatingActionButton(
+              mini: true,
+              backgroundColor: _showNotesPanel
+                  ? AppColors.primaryBlue
+                  : (isDark ? const Color(0xFF1E243A) : Colors.white),
+              foregroundColor: _showNotesPanel
+                  ? Colors.white
+                  : (isDark ? Colors.white70 : AppColors.primaryBlue),
+              elevation: 6,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999),
+                side: BorderSide(
+                  color: _showNotesPanel ? Colors.transparent : AppColors.line,
+                  width: 1.5,
+                ),
+              ),
+              onPressed: () {
+                _safeSetState(() {
+                  _showNotesPanel = !_showNotesPanel;
+                  if (_showNotesPanel) _showChat = false;
+                });
+              },
+              child: const Icon(Icons.note_alt_outlined, size: 20),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFloatingNotes() {
+    if (!_showNotesPanel) return const SizedBox.shrink();
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final size = MediaQuery.of(context).size;
+    
+    // If not positioned initially, place it near the middle-right
+    if (!_notesPositionedInitially) {
+      _notesPosition = Offset((size.width - _notesWidth - 20).clamp(0.0, size.width), 120.0);
+      _notesPositionedInitially = true;
+    }
+
+    // Ensure it stays within screen bounds (clamp position)
+    double maxX = (size.width - 100.0).clamp(0.0, size.width);
+    double maxY = (size.height - 150.0).clamp(0.0, size.height);
+    double x = _notesPosition.dx.clamp(0.0, maxX);
+    double y = _notesPosition.dy.clamp(0.0, maxY);
+    _notesPosition = Offset(x, y);
+
+    return Positioned(
+      left: _notesPosition.dx,
+      top: _notesPosition.dy,
+      child: Material(
+        type: MaterialType.transparency,
+        child: Container(
+          width: _notesWidth,
+          height: _notesHeight,
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF1E243A) : Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: AppColors.line, width: 1.5),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(0.35),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Column(
+            children: [
+              // Header (Draggable handle)
+              GestureDetector(
+                onPanUpdate: (details) {
+                  _safeSetState(() {
+                    _notesPosition = Offset(
+                      _notesPosition.dx + details.delta.dx,
+                      _notesPosition.dy + details.delta.dy,
+                    );
+                  });
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: isDark ? const Color(0xFF13192B) : const Color(0xFFF1F5F9),
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(15),
+                      topRight: Radius.circular(15),
+                    ),
+                    border: Border(bottom: BorderSide(color: AppColors.line)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.note_alt_outlined, size: 16, color: AppColors.primaryBlue),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Class Notes',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: isDark ? Colors.white : AppColors.textPrimary,
+                        ),
+                      ),
+                      const Spacer(),
+                      // Close button
+                      GestureDetector(
+                        onTap: () => _safeSetState(() => _showNotesPanel = false),
+                        child: const Icon(Icons.close, size: 16, color: AppColors.ink500),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              // Content (Notes text field)
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.all(10.0),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: isDark ? const Color(0xFF0F1322) : const Color(0xFFF8FAFC),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: AppColors.line),
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    child: TextField(
+                      controller: _notesController,
+                      maxLines: null,
+                      keyboardType: TextInputType.multiline,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: isDark ? Colors.white : AppColors.textPrimary,
+                        height: 1.4,
+                      ),
+                      onChanged: _onNotesChanged,
+                      decoration: const InputDecoration(
+                        hintText: 'Type your notes here...',
+                        hintStyle: TextStyle(color: AppColors.ink400, fontSize: 12),
+                        border: InputBorder.none,
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              // Bottom PDF Download strip & Resize Handle
+              Padding(
+                padding: const EdgeInsets.only(left: 10, right: 10, bottom: 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: AppButton(
+                        size: ButtonSize.sm,
+                        onPressed: _exportToPdf,
+                        child: const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.download_rounded, size: 14),
+                            SizedBox(width: 6),
+                            Text('Export PDF', style: TextStyle(fontSize: 12)),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    // Resize handle (bottom right)
+                    GestureDetector(
+                      onPanUpdate: (details) {
+                        _safeSetState(() {
+                          _notesWidth = (_notesWidth + details.delta.dx).clamp(200.0, 500.0);
+                          _notesHeight = (_notesHeight + details.delta.dy).clamp(200.0, 600.0);
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: BoxDecoration(
+                          color: isDark ? Colors.white10 : Colors.black12,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Icon(
+                          Icons.filter_list_rounded,
+                          size: 14,
+                          color: isDark ? Colors.white60 : AppColors.ink500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -3898,5 +4132,107 @@ class _Tile extends StatelessWidget {
           duration: 400.ms,
           curve: Curves.easeOutCubic,
         );
+  }
+}
+
+class BlinkingDot extends StatefulWidget {
+  const BlinkingDot({super.key});
+
+  @override
+  State<BlinkingDot> createState() => _BlinkingDotState();
+}
+
+class _BlinkingDotState extends State<BlinkingDot> with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 1),
+    )..repeat(reverse: true);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _controller,
+      child: Container(
+        width: 8,
+        height: 8,
+        decoration: const BoxDecoration(
+          color: Colors.red,
+          shape: BoxShape.circle,
+        ),
+      ),
+    );
+  }
+}
+
+class RecordingTimerWidget extends StatefulWidget {
+  final int startedAtMs;
+  const RecordingTimerWidget({super.key, required this.startedAtMs});
+
+  @override
+  State<RecordingTimerWidget> createState() => _RecordingTimerWidgetState();
+}
+
+class _RecordingTimerWidgetState extends State<RecordingTimerWidget> {
+  late Timer _timer;
+  int _seconds = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _updateTime();
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      _updateTime();
+    });
+  }
+
+  void _updateTime() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final diff = now - widget.startedAtMs;
+    if (mounted) {
+      setState(() {
+        _seconds = (diff / 1000).clamp(0, double.infinity).toInt();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  String _formatDuration(int totalSecs) {
+    final hrs = totalSecs ~/ 3600;
+    final mins = (totalSecs % 3600) ~/ 60;
+    final secs = totalSecs % 60;
+    
+    final hrsStr = hrs > 0 ? '${hrs.toString().padLeft(2, '0')}:' : '';
+    final minsStr = '${mins.toString().padLeft(2, '0')}:';
+    final secsStr = secs.toString().padLeft(2, '0');
+    return '$hrsStr$minsStr$secsStr';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      _formatDuration(_seconds),
+      style: const TextStyle(
+        color: Colors.white,
+        fontWeight: FontWeight.w600,
+        fontSize: 12,
+      ),
+    );
   }
 }

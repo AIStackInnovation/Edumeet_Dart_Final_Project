@@ -23,12 +23,13 @@ class AppColors {
   static const textSecondary = Color(0xFF64748B);
 
   // Neutrals - Dark Theme
-  static const darkBackground = Color(0xFF0B0F19);
-  static const darkSurface = Color(0xFF1E293B);
-  static const darkCard = Color(0xFF1E293B);
-  static const darkBorder = Color(0xFF334155);
-  static const darkTextPrimary = Color(0xFFF8FAFC);
+  static const darkBackground = Color(0xFF0B0F1A);
+  static const darkSurface = Color(0xFF151A28);
+  static const darkCard = Color(0xFF151A28);
+  static const darkBorder = Color(0xFF2A3247);
+  static const darkTextPrimary = Color(0xFFE5E9F2);
   static const darkTextSecondary = Color(0xFF94A3B8);
+  static const darkElevatedSurface = Color(0xFF1C2333);
 
   // Legacy mappings for compatibility
   static const primaryNavy = textPrimary;
@@ -76,7 +77,24 @@ class AppColors {
       Theme.of(context).scaffoldBackgroundColor;
 
   static Color surfaceOf(BuildContext context) =>
-      Theme.of(context).colorScheme.surface;
+      Theme.of(context).brightness == Brightness.dark
+          ? darkSurface
+          : surface;
+
+  static Color cardOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? darkCard
+          : card;
+
+  static Color elevatedSurfaceOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? darkElevatedSurface
+          : surface;
+
+  static Color borderOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? darkBorder
+          : border;
 
   static Color lineOf(BuildContext context) =>
       Theme.of(context).dividerColor;
@@ -92,6 +110,37 @@ class AppColors {
         ? darkTextSecondary
         : textSecondary;
   }
+
+  // Adaptive status colors (Success, Warning, Error)
+  static Color successOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFF34D399)
+          : const Color(0xFF10B981);
+
+  static Color successContainerOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0x1534D399)
+          : const Color(0x1510B981);
+
+  static Color warningOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFFFBBF24)
+          : const Color(0xFFF59E0B);
+
+  static Color warningContainerOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0x15FBBF24)
+          : const Color(0x15F59E0B);
+
+  static Color errorOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFFF87171)
+          : const Color(0xFFEF4444);
+
+  static Color errorContainerOf(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0x15F87171)
+          : const Color(0x15EF4444);
 }
 
 // ── Spacing Tokens ───────────────────────────────────────────────────────────
@@ -197,21 +246,21 @@ class AppTheme {
       bodyColor: AppColors.textPrimary,
       displayColor: AppColors.textPrimary,
     ).copyWith(
-      displayLarge:  GoogleFonts.inter(fontWeight: FontWeight.w800, color: AppColors.textPrimary),
-      displayMedium: GoogleFonts.inter(fontWeight: FontWeight.w800, color: AppColors.textPrimary),
-      displaySmall:  GoogleFonts.inter(fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-      headlineLarge: GoogleFonts.inter(fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-      headlineMedium:GoogleFonts.inter(fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-      headlineSmall: GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-      titleLarge:    GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-      titleMedium:   GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-      titleSmall:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.textPrimary),
-      bodyLarge:     GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.textPrimary),
-      bodyMedium:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary),
-      bodySmall:     GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary),
-      labelLarge:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.textPrimary),
-      labelMedium:   GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary),
-      labelSmall:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary),
+      displayLarge:  GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w800, color: AppColors.textPrimary, letterSpacing: -0.5),
+      displayMedium: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w800, color: AppColors.textPrimary, letterSpacing: -0.5),
+      displaySmall:  GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700, color: AppColors.textPrimary, letterSpacing: -0.5),
+      headlineLarge: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700, color: AppColors.textPrimary, letterSpacing: -0.5),
+      headlineMedium:GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700, color: AppColors.textPrimary, letterSpacing: -0.5),
+      headlineSmall: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w600, color: AppColors.textPrimary, letterSpacing: -0.5),
+      titleLarge:    GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.textPrimary, fontSize: 17),
+      titleMedium:   GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.textPrimary, fontSize: 15),
+      titleSmall:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.textPrimary, fontSize: 13),
+      bodyLarge:     GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textPrimary, fontSize: 14.5),
+      bodyMedium:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary, fontSize: 14),
+      bodySmall:     GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary, fontSize: 12),
+      labelLarge:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.textPrimary, fontSize: 12.5),
+      labelMedium:   GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary, fontSize: 11),
+      labelSmall:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.textSecondary, fontSize: 10),
     );
 
     return base.copyWith(
@@ -219,8 +268,10 @@ class AppTheme {
       textTheme: textTheme,
       colorScheme: base.colorScheme.copyWith(
         primary:   AppColors.primary,
-        secondary: Color(0xFF8B5CF6),
+        secondary: const Color(0xFF8B5CF6),
         surface:   AppColors.surface,
+        onSurface: AppColors.textPrimary,
+        surfaceContainer: AppColors.surface,
         error:     AppColors.error,
         brightness: Brightness.light,
       ),
@@ -235,10 +286,10 @@ class AppTheme {
       chipTheme: ChipThemeData(
         backgroundColor: AppColors.surface,
         selectedColor: AppColors.primary,
-        labelStyle: GoogleFonts.inter(fontWeight: FontWeight.w600),
+        labelStyle: GoogleFonts.inter(fontWeight: FontWeight.w600, fontSize: 12),
         side: const BorderSide(color: AppColors.border),
         shape: const StadiumBorder(),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
@@ -277,30 +328,32 @@ class AppTheme {
       bodyColor: AppColors.darkTextPrimary,
       displayColor: AppColors.darkTextPrimary,
     ).copyWith(
-      displayLarge:  GoogleFonts.inter(fontWeight: FontWeight.w800, color: AppColors.darkTextPrimary),
-      displayMedium: GoogleFonts.inter(fontWeight: FontWeight.w800, color: AppColors.darkTextPrimary),
-      displaySmall:  GoogleFonts.inter(fontWeight: FontWeight.w700, color: AppColors.darkTextPrimary),
-      headlineLarge: GoogleFonts.inter(fontWeight: FontWeight.w700, color: AppColors.darkTextPrimary),
-      headlineMedium:GoogleFonts.inter(fontWeight: FontWeight.w700, color: AppColors.darkTextPrimary),
-      headlineSmall: GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.darkTextPrimary),
-      titleLarge:    GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.darkTextPrimary),
-      titleMedium:   GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.darkTextPrimary),
-      titleSmall:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.darkTextPrimary),
-      bodyLarge:     GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.darkTextPrimary),
-      bodyMedium:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary),
-      bodySmall:     GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary),
-      labelLarge:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.darkTextPrimary),
-      labelMedium:   GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary),
-      labelSmall:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary),
+      displayLarge:  GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w800, color: AppColors.darkTextPrimary, letterSpacing: -0.5),
+      displayMedium: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w800, color: AppColors.darkTextPrimary, letterSpacing: -0.5),
+      displaySmall:  GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700, color: AppColors.darkTextPrimary, letterSpacing: -0.5),
+      headlineLarge: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700, color: AppColors.darkTextPrimary, letterSpacing: -0.5),
+      headlineMedium:GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700, color: AppColors.darkTextPrimary, letterSpacing: -0.5),
+      headlineSmall: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w600, color: AppColors.darkTextPrimary, letterSpacing: -0.5),
+      titleLarge:    GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.darkTextPrimary, fontSize: 17),
+      titleMedium:   GoogleFonts.inter(fontWeight: FontWeight.w600, color: AppColors.darkTextPrimary, fontSize: 15),
+      titleSmall:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.darkTextPrimary, fontSize: 13),
+      bodyLarge:     GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextPrimary, fontSize: 14.5),
+      bodyMedium:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary, fontSize: 14),
+      bodySmall:     GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary, fontSize: 12),
+      labelLarge:    GoogleFonts.inter(fontWeight: FontWeight.w500, color: AppColors.darkTextPrimary, fontSize: 12.5),
+      labelMedium:   GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary, fontSize: 11),
+      labelSmall:    GoogleFonts.inter(fontWeight: FontWeight.w400, color: AppColors.darkTextSecondary, fontSize: 10),
     );
 
     return base.copyWith(
       scaffoldBackgroundColor: AppColors.darkBackground,
       textTheme: textTheme,
       colorScheme: base.colorScheme.copyWith(
-        primary:   AppColors.primary,
-        secondary: Color(0xFF8B5CF6),
+        primary:   const Color(0xFF818CF8), // brand indigo lightened for dark
+        secondary: const Color(0xFF8B5CF6),
         surface:   AppColors.darkSurface,
+        onSurface: AppColors.darkTextPrimary,
+        surfaceContainer: AppColors.darkElevatedSurface,
         error:     AppColors.error,
         brightness: Brightness.dark,
       ),
@@ -314,10 +367,10 @@ class AppTheme {
       ),
       chipTheme: const ChipThemeData(
         backgroundColor: AppColors.darkSurface,
-        selectedColor: AppColors.primary,
+        selectedColor: Color(0xFF818CF8),
         side: BorderSide(color: AppColors.darkBorder),
         shape: StadiumBorder(),
-        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
@@ -333,7 +386,7 @@ class AppTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadius.md),
-          borderSide: const BorderSide(color: AppColors.primary, width: 2),
+          borderSide: const BorderSide(color: Color(0xFF818CF8), width: 2),
         ),
         errorBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadius.md),

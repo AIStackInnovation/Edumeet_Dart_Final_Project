@@ -76,6 +76,16 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setUser(User u) {
+    _user = u;
+    notifyListeners();
+  }
+
+  void clearUser() {
+    _user = null;
+    notifyListeners();
+  }
+
   void updateAvatar(String url) {
     if (_user != null) {
       _user = User(
@@ -85,6 +95,11 @@ class AuthProvider extends ChangeNotifier {
         role: _user!.role,
         avatarColor: _user!.avatarColor,
         avatarUrl: url,
+        about: _user!.about,
+        phone: _user!.phone,
+        dateOfBirth: _user!.dateOfBirth,
+        qualification: _user!.qualification,
+        institution: _user!.institution,
       );
       notifyListeners();
     }
@@ -99,6 +114,11 @@ class AuthProvider extends ChangeNotifier {
         role: _user!.role,
         avatarColor: _user!.avatarColor,
         avatarUrl: _user!.avatarUrl,
+        about: _user!.about,
+        phone: _user!.phone,
+        dateOfBirth: _user!.dateOfBirth,
+        qualification: _user!.qualification,
+        institution: _user!.institution,
       );
       notifyListeners();
     }

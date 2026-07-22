@@ -14,7 +14,6 @@ import '../widgets/app_input.dart';
 import '../widgets/aurora_background.dart';
 import '../widgets/glass_card.dart';
 import '../widgets/navbar.dart';
-import '../widgets/particle_background.dart';
 import '../widgets/toast.dart';
 
 /// Signup — JodeTX glass-card design. All auth/role logic preserved.
@@ -57,7 +56,17 @@ class _SignupPageState extends State<SignupPage> {
           );
       if (!mounted) return;
       toast.success('Account created!');
-      context.go('/catalog');
+      final state = GoRouterState.of(context);
+      final redirect = state.uri.queryParameters['redirect'] ?? state.uri.queryParameters['from'];
+      final auth = context.read<AuthProvider>();
+      final isTeacher = auth.user?.role == Role.teacher || auth.user?.role == Role.admin;
+      if (redirect != null && redirect.isNotEmpty) {
+        context.go(redirect);
+      } else if (isTeacher) {
+        context.go('/teach');
+      } else {
+        context.go('/catalog');
+      }
     } on ApiError catch (e) {
       toast.error(e.message);
     } catch (e) {
@@ -78,8 +87,7 @@ class _SignupPageState extends State<SignupPage> {
     final isMobile = sizeOf(context) == ScreenSize.mobile;
     final hPad = isMobile ? 16.0 : 24.0;
     return AppScaffold(
-      body: ParticleBackground(
-        child: AuroraBackground(
+      body: AuroraBackground(
           child: SafeArea(
             child: Center(
               child: SingleChildScrollView(
@@ -245,7 +253,6 @@ class _SignupPageState extends State<SignupPage> {
             ),
           ),
         ),
-      ),
     );
   }
 }

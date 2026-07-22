@@ -29,10 +29,12 @@ class ToastController extends ChangeNotifier {
     Future.delayed(duration, () => remove(id));
   }
 
-  void success(String m, {Duration duration = const Duration(milliseconds: 3800)}) =>
-      _add(m, ToastType.success, duration: duration);
-  void error(String m, {Duration duration = const Duration(milliseconds: 3800)}) =>
-      _add(m, ToastType.error, duration: duration);
+  void success(String m, {Duration duration = const Duration(milliseconds: 3800)}) {
+    _add(m, ToastType.success, duration: duration);
+  }
+  void error(String m, {Duration duration = const Duration(milliseconds: 3800)}) {
+    _add(m, ToastType.error, duration: duration);
+  }
   void info(String m, {Duration duration = const Duration(milliseconds: 3800)}) =>
       _add(m, ToastType.info, duration: duration);
 

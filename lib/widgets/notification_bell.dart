@@ -8,9 +8,11 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:provider/provider.dart';
+
 import '../models/models.dart';
 import '../services/courses_api.dart';
-import '../services/socket_service.dart';
+import '../services/notifications_provider.dart';
 import '../theme/app_theme.dart';
 import '../theme/motion.dart';
 import 'toast.dart';
@@ -29,11 +31,11 @@ class NotificationBell extends StatefulWidget {
 
 class _NotificationBellState extends State<NotificationBell>
     with SingleTickerProviderStateMixin {
-  List<AppNotification> _items = [];
-  int _unread = 0;
   Timer? _reminderTimer;
   final _layerLink = LayerLink();
   OverlayEntry? _overlay;
+  int _lastUnreadCount = 0;
+  NotificationsProvider? _notificationsProvider;
 
   // Bell bounce controller — uses Motion.slow for a natural ring feel
   late final AnimationController _bellCtrl = AnimationController(
@@ -44,85 +46,37 @@ class _NotificationBellState extends State<NotificationBell>
   @override
   void initState() {
     super.initState();
-    _load();
-    _attachSocket();
     _reminderTimer =
         Timer.periodic(const Duration(seconds: 10), (_) => _checkReminders());
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final provider = Provider.of<NotificationsProvider>(context);
+    if (_notificationsProvider != provider) {
+      _notificationsProvider?.removeListener(_onProviderUpdate);
+      _notificationsProvider = provider;
+      _notificationsProvider?.addListener(_onProviderUpdate);
+      _lastUnreadCount = provider.unreadCount;
+    }
+  }
+
+  void _onProviderUpdate() {
+    final newCount = _notificationsProvider?.unreadCount ?? 0;
+    if (newCount > _lastUnreadCount) {
+      _bellCtrl.forward(from: 0);
+    }
+    _lastUnreadCount = newCount;
+  }
+
+  @override
   void dispose() {
     _reminderTimer?.cancel();
-    _detachSocket();
+    _notificationsProvider?.removeListener(_onProviderUpdate);
     _overlay?.remove();
     _bellCtrl.dispose();
     super.dispose();
-  }
-
-  Future<void> _load() async {
-    try {
-      final res = await NotificationsApi.list();
-      if (!mounted) return;
-      setState(() {
-        _items = res.notifications;
-        _unread = res.unread;
-      });
-    } catch (_) {}
-  }
-
-  void _attachSocket() {
-    final s = getSocket();
-    s.on('notification', _onNotification);
-    s.on('notification-deleted', _onNotificationDeleted);
-  }
-
-  void _detachSocket() {
-    final s = getSocket();
-    s.off('notification', _onNotification);
-    s.off('notification-deleted', _onNotificationDeleted);
-  }
-
-  void _onNotification(dynamic data) {
-    if (data is! Map) return;
-    final n = AppNotification.fromJson(data.cast<String, dynamic>());
-    if (!mounted) return;
-    setState(() {
-      _items = [n, ..._items];
-      _unread += 1;
-    });
-    toast.info(n.title);
-    // Bell bounce animation
-    _bellCtrl.forward(from: 0);
-  }
-
-  void _onNotificationDeleted(dynamic data) {
-    if (!mounted) return;
-    final id = (data is Map ? data['id'] : data)?.toString();
-    setState(() {
-      _items = _items.where((e) => e.id != id).toList();
-      _unread = _items.where((e) => !e.isRead).length;
-    });
-  }
-
-  Future<void> _markAllRead() async {
-    try {
-      await NotificationsApi.markAllRead();
-      if (!mounted) return;
-      setState(() {
-        _items = _items
-            .map((e) => AppNotification(
-                  id: e.id,
-                  type: e.type,
-                  title: e.title,
-                  body: e.body,
-                  lectureId: e.lectureId,
-                  isRead: true,
-                  createdAt: e.createdAt,
-                ))
-            .toList();
-        _unread = 0;
-      });
-    } catch (_) {}
   }
 
   Future<void> _checkReminders() async {
@@ -165,6 +119,11 @@ class _NotificationBellState extends State<NotificationBell>
   }
 
   OverlayEntry _buildOverlay() {
+    final mediaQuery = MediaQuery.of(context);
+    final screenWidth = mediaQuery.size.width;
+    final topPadding = mediaQuery.padding.top;
+    final isMobile = screenWidth < 600;
+
     return OverlayEntry(
       builder: (context) => Stack(
         children: [
@@ -177,67 +136,106 @@ class _NotificationBellState extends State<NotificationBell>
               },
             ),
           ),
-          CompositedTransformFollower(
-            link: _layerLink,
-            targetAnchor: Alignment.bottomRight,
-            followerAnchor: Alignment.topRight,
-            offset: const Offset(0, 8),
-            child: Material(
-              color: Colors.transparent,
-              child: _NotificationPanel(
-                items: _items,
-                onMarkAll: _markAllRead,
-                onSeeAll: () {
-                  _overlay?.remove();
-                  _overlay = null;
-                  context.go('/notifications');
-                },
-                onTapItem: (n) {
-                  _overlay?.remove();
-                  _overlay = null;
-                  NotificationsApi.markRead(n.id);
-                  if (n.lectureId != null) {
-                    final router = GoRouter.of(context);
-                    LecturesApi.access(n.lectureId!).then((accessRes) {
-                      final l = accessRes.lecture;
-                      if (l.type == LectureType.live ||
-                          l.type == LectureType.stream) {
-                        router.go('/live/${l.id}');
-                      } else {
-                        router.go('/lectures/${l.id}');
-                      }
-                    }).catchError((_) {
-                      router.go('/lectures/${n.lectureId}');
-                    });
-                  } else {
-                    final parts = (n.body ?? '').split('|');
-                    if (parts.length > 1) {
-                      final path = parts[1].trim();
-                      if (path.startsWith('/')) {
-                        GoRouter.of(context).go(path);
-                      }
-                    }
-                  }
-                },
+          if (isMobile)
+            Positioned(
+              top: topPadding + kToolbarHeight + 8,
+              left: 12,
+              right: 12,
+              child: Material(
+                color: Colors.transparent,
+                child: Consumer<NotificationsProvider>(
+                  builder: (context, provider, _) {
+                    final unreadItems = provider.items.where((e) => !e.isRead).toList();
+                    return _NotificationPanel(
+                      items: unreadItems,
+                      onMarkAll: provider.markAllRead,
+                      onSeeAll: () {
+                        _overlay?.remove();
+                        _overlay = null;
+                        context.push('/notifications');
+                      },
+                      onTapItem: (n) {
+                        _overlay?.remove();
+                        _overlay = null;
+                        provider.markRead(n.id);
+                        _handleNavigation(n);
+                      },
+                    );
+                  },
+                ),
+              ),
+            )
+          else
+            CompositedTransformFollower(
+              link: _layerLink,
+              targetAnchor: Alignment.bottomRight,
+              followerAnchor: Alignment.topRight,
+              offset: const Offset(0, 8),
+              child: Material(
+                color: Colors.transparent,
+                child: Consumer<NotificationsProvider>(
+                  builder: (context, provider, _) {
+                    final unreadItems = provider.items.where((e) => !e.isRead).toList();
+                    return _NotificationPanel(
+                      items: unreadItems,
+                      onMarkAll: provider.markAllRead,
+                      onSeeAll: () {
+                        _overlay?.remove();
+                        _overlay = null;
+                        context.push('/notifications');
+                      },
+                      onTapItem: (n) {
+                        _overlay?.remove();
+                        _overlay = null;
+                        provider.markRead(n.id);
+                        _handleNavigation(n);
+                      },
+                    );
+                  },
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
   }
 
+  void _handleNavigation(AppNotification n) {
+    if (n.lectureId != null) {
+      final router = GoRouter.of(context);
+      LecturesApi.access(n.lectureId!).then((accessRes) {
+        final l = accessRes.lecture;
+        if (l.type == LectureType.live ||
+            l.type == LectureType.stream) {
+          router.push('/live/${l.id}');
+        } else {
+          router.push('/lectures/${l.id}');
+        }
+      }).catchError((_) {
+        router.push('/lectures/${n.lectureId}');
+      });
+    } else {
+      final parts = (n.body ?? '').split('|');
+      if (parts.length > 1) {
+        final path = parts[1].trim();
+        if (path.startsWith('/')) {
+          GoRouter.of(context).push(path);
+        }
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final unread = context.watch<NotificationsProvider>().unreadCount;
     return Semantics(
-      label: 'Notifications${_unread > 0 ? ", $_unread unread" : ""}',
+      label: 'Notifications${unread > 0 ? ", $unread unread" : ""}',
       button: true,
       child: CompositedTransformTarget(
         link: _layerLink,
         child: Stack(
           clipBehavior: Clip.none,
           children: [
-            // Bell icon with bounce animation on new notification
             AnimatedBuilder(
               animation: _bellCtrl,
               builder: (_, child) {
@@ -256,9 +254,7 @@ class _NotificationBellState extends State<NotificationBell>
                 tooltip: 'Notifications',
               ),
             ),
-
-            // Unread badge — navy/blue gradient pill with pop entrance
-            if (_unread > 0)
+            if (unread > 0)
               Positioned(
                 right: 6,
                 top: 6,
@@ -273,7 +269,7 @@ class _NotificationBellState extends State<NotificationBell>
                   constraints:
                       const BoxConstraints(minWidth: 16, minHeight: 16),
                   child: Text(
-                    _unread > 9 ? '9+' : '$_unread',
+                    unread > 9 ? '9+' : '$unread',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                       color: Colors.white,
@@ -281,7 +277,7 @@ class _NotificationBellState extends State<NotificationBell>
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                ).animate(key: ValueKey(_unread)).scale(
+                ).animate(key: ValueKey(unread)).scale(
                       begin: const Offset(0.0, 0.0),
                       end: const Offset(1.0, 1.0),
                       duration: 400.ms,

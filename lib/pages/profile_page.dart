@@ -3,13 +3,17 @@ import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:intl/intl.dart';
 
 import '../models/models.dart';
 import '../services/auth_provider.dart';
 import '../services/cloudinary_upload.dart';
+import '../services/user_api.dart';
+import '../services/student_progress_provider.dart';
 import '../theme/app_theme.dart';
 import '../theme/edu_icons.dart';
 import '../theme/theme_controller.dart';
@@ -17,12 +21,14 @@ import '../widgets/app_button.dart';
 import '../widgets/aurora_background.dart';
 import '../widgets/avatar.dart';
 import '../widgets/badge.dart';
-import '../widgets/glass_card.dart';
 import '../widgets/navbar.dart';
-import '../widgets/particle_background.dart';
 import '../widgets/toast.dart';
+import '../widgets/skeleton.dart';
+import '../services/socket_service.dart';
+import '../services/courses_api.dart';
+import 'file_viewer_page.dart';
+import '../services/sound_service.dart';
 
-/// User profile page with dark/light mode toggle, camera captures, and student profile metadata.
 class ProfilePage extends StatefulWidget {
   const ProfilePage({super.key});
 
@@ -33,29 +39,95 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   bool _uploading = false;
   double _uploadProgress = 0.0;
+  bool _saving = false;
+  bool _hasUnsavedChanges = false;
+  bool _loadingStats = false;
+  final List<String> _registeredSocketEvents = [];
 
-  late TextEditingController _nameCtrl;
-  late TextEditingController _dobCtrl;
-  late TextEditingController _professionCtrl;
-  late TextEditingController _detailsCtrl;
+  late String _name;
+  late String _about;
+  String? _phone;
+  DateTime? _dob;
+  String? _qualification;
+  String? _institution;
+  String? _avatarUrl;
 
   @override
   void initState() {
     super.initState();
     final user = context.read<AuthProvider>().user;
-    _nameCtrl = TextEditingController(text: user?.name ?? '');
-    _dobCtrl = TextEditingController(text: '15/08/2005');
-    _professionCtrl = TextEditingController(text: 'Student Class X-B');
-    _detailsCtrl = TextEditingController(text: 'Enthusiastic science and computer programming student.');
+    _name = user?.name ?? '';
+    _about = user?.about ?? 'Hey there! I am using EduMeet.';
+    _phone = user?.phone;
+    _dob = user?.dateOfBirth;
+    _qualification = user?.qualification;
+    _institution = user?.institution;
+    _avatarUrl = user?.avatarUrl;
+
+    _loadProfileStats();
+    _initSocketListeners();
   }
 
   @override
   void dispose() {
-    _nameCtrl.dispose();
-    _dobCtrl.dispose();
-    _professionCtrl.dispose();
-    _detailsCtrl.dispose();
+    _cleanupSocketListeners();
     super.dispose();
+  }
+
+  void _initSocketListeners() {
+    final user = context.read<AuthProvider>().user;
+    if (user == null) return;
+
+    final socket = getSocket();
+    if (user.role == Role.teacher || user.role == Role.admin) {
+      CoursesApi.mineTeaching().then((courses) {
+        if (mounted) {
+          for (final course in courses) {
+            final evName = 'subscription:changed:${course.id}';
+            socket.on(evName, _onSocketEvent);
+            _registeredSocketEvents.add(evName);
+          }
+        }
+      }).catchError((err) {
+        debugPrint('Failed to load courses for socket listeners: $err');
+      });
+    } else {
+      socket.on('progress:updated', _onSocketEvent);
+      _registeredSocketEvents.add('progress:updated');
+      socket.on('enrollment:changed', _onSocketEvent);
+      _registeredSocketEvents.add('enrollment:changed');
+    }
+  }
+
+  void _onSocketEvent(dynamic data) {
+    if (mounted) {
+      _loadProfileStats();
+    }
+  }
+
+  void _cleanupSocketListeners() {
+    final socket = getSocket();
+    for (final ev in _registeredSocketEvents) {
+      socket.off(ev, _onSocketEvent);
+    }
+    _registeredSocketEvents.clear();
+  }
+
+  Future<void> _loadProfileStats() async {
+    if (_loadingStats) return;
+    setState(() => _loadingStats = true);
+    try {
+      final updatedUser = await UserApi.getMyProfile();
+      if (mounted) {
+        context.read<AuthProvider>().setUser(updatedUser);
+      }
+    } catch (e) {
+      debugPrint('Error loading stats: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _loadingStats = false);
+      }
+    }
   }
 
   Future<void> _pickAndUploadImage({required bool camera}) async {
@@ -63,23 +135,20 @@ class _ProfilePageState extends State<ProfilePage> {
       final picker = ImagePicker();
       XFile? file;
 
-      // ── Request Camera / Gallery and pick image ─────────────────────────────
       try {
         if (camera) {
-          // Visual toast permission reminder
           toast.info('Starting camera. Please grant camera access if prompted.');
         }
         file = await picker.pickImage(
           source: camera ? ImageSource.camera : ImageSource.gallery,
-          maxWidth: 1024, // High resolution for cropping
+          maxWidth: 1024,
           maxHeight: 1024,
           imageQuality: 90,
         );
       } catch (e) {
         if (camera) {
-          toast.error('Could not access camera. Please check browser permissions.');
+          toast.error('Could not access camera. Please check permissions.');
         }
-        // Fallback to file picker
         final result = await FilePicker.platform.pickFiles(
           type: FileType.image,
           allowMultiple: false,
@@ -121,99 +190,446 @@ class _ProfilePageState extends State<ProfilePage> {
         _uploadProgress = 0.0;
       });
 
-      // Upload cropped photo to Cloudinary
       final url = await uploadToCloudinary(
         bytes: bytes,
         filename: filename,
         onProgress: (p) => setState(() => _uploadProgress = p),
       );
 
-      // Save locally to AuthProvider
-      if (mounted) {
-        context.read<AuthProvider>().updateAvatar(url);
-        toast.success('Profile picture updated successfully!');
-      }
+      setState(() {
+        _avatarUrl = url;
+        _hasUnsavedChanges = true;
+      });
+      toast.success('Cropped image loaded. Save profile to apply changes.');
     } catch (e) {
-      if (mounted) {
-        toast.error('Failed to upload image: ${e.toString()}');
-      }
+      toast.error('Failed to upload image: ${e.toString()}');
     } finally {
-      if (mounted) {
-        setState(() => _uploading = false);
-      }
+      setState(() {
+        _uploading = false;
+      });
     }
   }
 
   void _showImagePickerOptions() {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    showDialog(
+    final bg = isDark ? const Color(0xFF1A1F30) : Colors.white;
+
+    showModalBottomSheet(
       context: context,
+      backgroundColor: Colors.transparent,
       builder: (ctx) {
-        return AlertDialog(
-          backgroundColor: isDark ? const Color(0xFF161B2E) : Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
+        return Container(
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
           ),
-          title: Text(
-            'Change Profile Photo',
-            style: GoogleFonts.poppins(
-              fontWeight: FontWeight.w800,
-              fontSize: 18,
-              color: isDark ? Colors.white : AppColors.textPrimary,
-            ),
-          ),
-          content: Column(
+          child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              ListTile(
-                leading: Container(
-                  padding: const EdgeInsets.all(8),
+              Padding(
+                padding: const EdgeInsets.only(top: 10, bottom: 4),
+                child: Container(
+                  width: 36,
+                  height: 4,
                   decoration: BoxDecoration(
-                    color: const Color(0xFF6366F1).withOpacity(0.15),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.camera_alt_rounded, color: Color(0xFF6366F1)),
-                ),
-                title: Text(
-                  'Take Photo from Camera',
-                  style: GoogleFonts.poppins(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14.5,
-                    color: isDark ? Colors.white : AppColors.textPrimary,
+                    color: isDark ? Colors.white24 : Colors.black12,
+                    borderRadius: BorderRadius.circular(2),
                   ),
                 ),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _pickAndUploadImage(camera: true);
-                },
               ),
-              const SizedBox(height: 8),
-              ListTile(
-                leading: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF00D4FF).withOpacity(0.15),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.photo_library_rounded, color: Color(0xFF00D4FF)),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    InkWell(
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _pickAndUploadImage(camera: true);
+                      },
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 56,
+                            height: 56,
+                            decoration: const BoxDecoration(
+                              color: Color(0xFFE91E63),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(Icons.photo_camera_rounded, color: Colors.white, size: 26),
+                          ),
+                          const SizedBox(height: 8),
+                          Text('Camera', style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w500)),
+                        ],
+                      ),
+                    ),
+                    InkWell(
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _pickAndUploadImage(camera: false);
+                      },
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 56,
+                            height: 56,
+                            decoration: const BoxDecoration(
+                              color: Color(0xFF2196F3),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(Icons.photo_library_rounded, color: Colors.white, size: 26),
+                          ),
+                          const SizedBox(height: 8),
+                          Text('Gallery', style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w500)),
+                        ],
+                      ),
+                    ),
+                    if (_avatarUrl != null && _avatarUrl!.isNotEmpty)
+                      InkWell(
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          setState(() {
+                            _avatarUrl = null;
+                            _hasUnsavedChanges = true;
+                          });
+                        },
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 56,
+                              height: 56,
+                              decoration: const BoxDecoration(
+                                color: Color(0xFFF44336),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(Icons.delete_rounded, color: Colors.white, size: 26),
+                            ),
+                            const SizedBox(height: 8),
+                            Text('Remove', style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w500)),
+                          ],
+                        ),
+                      ),
+                  ],
                 ),
-                title: Text(
-                  'Choose from Gallery',
-                  style: GoogleFonts.poppins(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14.5,
-                    color: isDark ? Colors.white : AppColors.textPrimary,
-                  ),
-                ),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _pickAndUploadImage(camera: false);
-                },
               ),
             ],
           ),
         );
       },
+    );
+  }
+
+  void _editField({
+    required String label,
+    required String initialValue,
+    required String? Function(String?) validator,
+    required void Function(String) onSave,
+    TextInputType? keyboardType,
+    int? maxLength,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final controller = TextEditingController(text: initialValue);
+    final formKey = GlobalKey<FormState>();
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        return Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(ctx).viewInsets.bottom,
+          ),
+          child: Container(
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF1E243A) : Colors.white,
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+            ),
+            padding: const EdgeInsets.all(20),
+            child: Form(
+              key: formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Edit $label',
+                        style: GoogleFonts.poppins(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: isDark ? Colors.white : AppColors.textPrimary,
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.pop(ctx),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: controller,
+                    keyboardType: keyboardType,
+                    maxLength: maxLength,
+                    autofocus: true,
+                    decoration: InputDecoration(
+                      labelText: label,
+                      hintText: 'Enter your $label',
+                    ),
+                    validator: validator,
+                  ),
+                  const SizedBox(height: 16),
+                  AppButton(
+                    fullWidth: true,
+                    onPressed: () {
+                      if (formKey.currentState!.validate()) {
+                        onSave(controller.text.trim());
+                        Navigator.pop(ctx);
+                      }
+                    },
+                    child: const Text('Apply'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _selectDateOfBirth() async {
+    final initialDate = _dob ?? DateTime.now().subtract(const Duration(days: 365 * 18));
+    final selected = await showDatePicker(
+      context: context,
+      initialDate: initialDate.isAfter(DateTime.now()) ? DateTime.now() : initialDate,
+      firstDate: DateTime(1900),
+      lastDate: DateTime.now(),
+    );
+    if (selected != null) {
+      setState(() {
+        _dob = selected;
+        _hasUnsavedChanges = true;
+      });
+    }
+  }
+
+  void _showChangePasswordSheet() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final currentCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+    bool loading = false;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            return Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(context).viewInsets.bottom,
+              ),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: isDark ? const Color(0xFF1E243A) : Colors.white,
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+                ),
+                padding: const EdgeInsets.all(20),
+                child: Form(
+                  key: formKey,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Change Password',
+                            style: GoogleFonts.poppins(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              color: isDark ? Colors.white : AppColors.textPrimary,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close),
+                            onPressed: () => Navigator.pop(ctx),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        controller: currentCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Current Password',
+                        ),
+                        validator: (v) => (v == null || v.isEmpty) ? 'Current password is required' : null,
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        controller: newCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'New Password (min 8 characters)',
+                        ),
+                        validator: (v) => (v == null || v.length < 8) ? 'New password must be at least 8 characters' : null,
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        controller: confirmCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Confirm New Password',
+                        ),
+                        validator: (v) {
+                          if (v == null || v.isEmpty) return 'Please confirm new password';
+                          if (v != newCtrl.text) return 'Passwords do not match';
+                          return null;
+                        },
+                      ),
+                      const SizedBox(height: 20),
+                      AppButton(
+                        fullWidth: true,
+                        loading: loading,
+                        onPressed: loading
+                            ? null
+                            : () async {
+                                if (formKey.currentState!.validate()) {
+                                  setModalState(() => loading = true);
+                                  try {
+                                    await UserApi.changePassword(
+                                      currentPassword: currentCtrl.text,
+                                      newPassword: newCtrl.text,
+                                    );
+                                    toast.success('Password changed successfully');
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                  } catch (e) {
+                                    toast.error(e.toString());
+                                  } finally {
+                                    setModalState(() => loading = false);
+                                  }
+                                }
+                              },
+                        child: const Text('Change Password'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _saveProfile() async {
+    setState(() {
+      _saving = true;
+    });
+
+    try {
+      final updatedUser = await UserApi.updateProfile(
+        name: _name,
+        about: _about,
+        phone: _phone,
+        dateOfBirth: _dob,
+        qualification: _qualification,
+        institution: _institution,
+        avatarUrl: _avatarUrl,
+      );
+
+      if (mounted) {
+        context.read<AuthProvider>().setUser(updatedUser);
+        setState(() {
+          _hasUnsavedChanges = false;
+        });
+        toast.success('Profile updated successfully!');
+      }
+    } catch (e) {
+      toast.error('Failed to save profile: ${e.toString()}');
+    } finally {
+      setState(() {
+        _saving = false;
+      });
+    }
+  }
+
+  Widget _buildWhatsappRow({
+    required IconData icon,
+    required String label,
+    required String value,
+    VoidCallback? onTap,
+    bool isReadOnly = false,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12.0),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              icon,
+              color: isDark ? const Color(0xFF94A3B8) : AppColors.ink500,
+              size: 22,
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    label.toUpperCase(),
+                    style: GoogleFonts.poppins(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: isDark ? const Color(0xFF64748B) : AppColors.ink500,
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    value.isEmpty ? 'Not set' : value,
+                    style: GoogleFonts.poppins(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w500,
+                      color: value.isEmpty
+                          ? (isDark ? Colors.white38 : Colors.black38)
+                          : (isDark ? Colors.white : AppColors.textPrimary),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (isReadOnly)
+              Icon(
+                Icons.lock_outline,
+                size: 18,
+                color: isDark ? Colors.white30 : Colors.black26,
+              )
+            else if (onTap != null)
+              Icon(
+                Icons.edit_outlined,
+                size: 18,
+                color: isDark ? const Color(0xFF6366F1) : AppColors.primary,
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -230,265 +646,647 @@ class _ProfilePageState extends State<ProfilePage> {
     }
 
     final isStudent = user.role == Role.student;
+    final stats = user.stats;
 
-    return AppScaffold(
-      body: AuroraBackground(
-        child: ParticleBackground(
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 48),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 500),
-                child: GlassCard(
-                  padding: const EdgeInsets.all(32),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+    return PopScope(
+      canPop: !_hasUnsavedChanges && !_saving,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop) return;
+        final discard = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Discard changes?'),
+            content: const Text('You have unsaved changes. Do you want to discard them?'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Keep Editing'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                style: TextButton.styleFrom(foregroundColor: AppColors.error),
+                child: const Text('Discard'),
+              ),
+            ],
+          ),
+        );
+        if (discard == true && mounted) {
+          setState(() {
+            _hasUnsavedChanges = false;
+          });
+          Navigator.pop(context);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: isDark ? AppColors.darkBackground : AppColors.background,
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_rounded),
+            onPressed: () => Navigator.maybePop(context),
+            tooltip: 'Go Back',
+          ),
+          title: Text(
+            'My Profile',
+            style: GoogleFonts.plusJakartaSans(
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              color: isDark ? Colors.white : AppColors.textPrimary,
+            ),
+          ),
+          actions: [
+            if (_hasUnsavedChanges)
+              Padding(
+                padding: const EdgeInsets.only(right: 12, top: 8, bottom: 8),
+                child: AppButton(
+                  size: ButtonSize.sm,
+                  variant: ButtonVariant.confirm,
+                  loading: _saving,
+                  onPressed: _saveProfile,
+                  child: const Text('Save'),
+                ),
+              ),
+          ],
+        ),
+        body: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Compact Header Card (~96px tall)
+                Container(
+                  height: 96,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: isDark ? AppColors.darkSurface : AppColors.surface,
+                    borderRadius: BorderRadius.circular(AppRadius.lg),
+                    border: Border.all(
+                      color: isDark ? AppColors.darkBorder : AppColors.border,
+                    ),
+                    boxShadow: AppShadows.card,
+                  ),
+                  child: Row(
                     children: [
-                      // Header info with Back button
-                      Row(
-                        children: [
-                          IconButton(
-                            icon: const Icon(Icons.arrow_back_rounded),
-                            onPressed: () => Navigator.maybePop(context),
-                            tooltip: 'Go Back',
-                          ),
-                          const SizedBox(width: 8),
-                          Icon(EduIcons.certificate, color: const Color(0xFF6366F1), size: 24),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              'My Profile',
-                              style: GoogleFonts.poppins(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w800,
+                      // LEFT: 64px avatar with 2px gradient ring + camera badge
+                      GestureDetector(
+                        onTap: () {
+                          if (_avatarUrl != null && _avatarUrl!.isNotEmpty) {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => FileViewerPage(
+                                  url: _avatarUrl!,
+                                  fileName: '${_name}_avatar.png',
+                                  fileType: 'image',
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            Container(
+                              width: 68,
+                              height: 68,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: kBrandGradient,
+                              ),
+                              child: Center(
+                                child: Container(
+                                  width: 64,
+                                  height: 64,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: isDark ? AppColors.darkBackground : AppColors.background,
+                                  ),
+                                  child: Center(
+                                    child: Avatar(
+                                      name: _name,
+                                      avatarColor: user.avatarColor,
+                                      avatarUrl: _avatarUrl,
+                                      size: 58,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              bottom: 0,
+                              right: 0,
+                              child: Material(
+                                color: AppColors.primary,
+                                shape: const CircleBorder(),
+                                elevation: 3,
+                                child: InkWell(
+                                  onTap: _uploading ? null : _showImagePickerOptions,
+                                  customBorder: const CircleBorder(),
+                                  child: Container(
+                                    padding: const EdgeInsets.all(5),
+                                    child: _uploading
+                                        ? const SizedBox(
+                                            width: 10,
+                                            height: 10,
+                                            child: CircularProgressIndicator(
+                                              color: Colors.white,
+                                              strokeWidth: 1.5,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.camera_alt_rounded,
+                                            color: Colors.white,
+                                            size: 10,
+                                          ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      // RIGHT: name, email, role chip
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(
+                              _name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.plusJakartaSans(
+                                fontSize: 17,
+                                fontWeight: FontWeight.bold,
                                 color: isDark ? Colors.white : AppColors.textPrimary,
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 28),
-
-                      // Avatar photo edit state
-                      Stack(
-                        children: [
-                          Avatar(
-                            name: user.name,
-                            avatarColor: user.avatarColor,
-                            avatarUrl: user.avatarUrl,
-                            size: 110,
-                          ),
-                          Positioned(
-                            bottom: 0,
-                            right: 0,
-                            child: Material(
-                              color: const Color(0xFF6366F1),
-                              shape: const CircleBorder(),
-                              elevation: 6,
-                              child: InkWell(
-                                onTap: _uploading ? null : _showImagePickerOptions,
-                                customBorder: const CircleBorder(),
-                                child: Container(
-                                  padding: const EdgeInsets.all(10),
-                                  child: _uploading
-                                      ? const SizedBox(
-                                          width: 18,
-                                          height: 18,
-                                          child: CircularProgressIndicator(
-                                            color: Colors.white,
-                                            strokeWidth: 2.5,
-                                          ),
-                                        )
-                                      : const Icon(
-                                          Icons.edit_rounded,
-                                          color: Colors.white,
-                                          size: 18,
-                                        ),
+                            const SizedBox(height: 2),
+                            Text(
+                              user.email,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.inter(
+                                fontSize: 12.5,
+                                color: isDark ? Colors.white54 : AppColors.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            // Role Chip (Indigo tint)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: AppColors.primary.withOpacity(0.12),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Text(
+                                user.role == Role.student ? 'Student' : 'Teacher',
+                                style: GoogleFonts.inter(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: isDark ? const Color(0xFF818CF8) : AppColors.primary,
                                 ),
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                      if (_uploading) ...[
-                        const SizedBox(height: 12),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(6),
-                          child: LinearProgressIndicator(
-                            value: _uploadProgress,
-                            minHeight: 6,
-                            backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFE2E8F0),
-                            valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF6366F1)),
-                          ),
+                          ],
                         ),
-                      ],
-                      const SizedBox(height: 18),
-
-                      // User name & Role badge
-                      Text(
-                        user.name,
-                        style: GoogleFonts.poppins(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                          color: isDark ? Colors.white : AppColors.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      AppBadge(
-                        user.role == Role.student ? 'Student' : (user.role == Role.teacher ? 'Teacher' : 'Administrator'),
-                        tone: user.role == Role.student
-                            ? BadgeTone.brand
-                            : (user.role == Role.teacher ? BadgeTone.warning : BadgeTone.danger),
-                        icon: user.role == Role.student ? EduIcons.school : EduIcons.teacher,
-                      ),
-                      const SizedBox(height: 24),
-                      Divider(color: isDark ? const Color(0xFF2A2F45) : const Color(0xFFE2E8F0)),
-                      const SizedBox(height: 18),
-
-                      // Basic Details Fields
-                      TextField(
-                        controller: _nameCtrl,
-                        decoration: const InputDecoration(labelText: 'Full Name'),
-                      ),
-                      const SizedBox(height: 16),
-
-                      if (isStudent) ...[
-                        // Student-only meta fields: DOB, Profession, Personal Details
-                        TextField(
-                          controller: _dobCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Date of Birth (DOB)',
-                            hintText: 'DD/MM/YYYY',
-                            prefixIcon: Icon(Icons.cake_outlined),
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        TextField(
-                          controller: _professionCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Profession / Class',
-                            prefixIcon: Icon(Icons.school_outlined),
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        TextField(
-                          controller: _detailsCtrl,
-                          maxLines: 2,
-                          decoration: const InputDecoration(
-                            labelText: 'Personal Details / Bio',
-                            prefixIcon: Icon(Icons.info_outline_rounded),
-                          ),
-                        ),
-                        const SizedBox(height: 20),
-                      ],
-
-                      // Email info row details
-                      Row(
-                        children: [
-                          Icon(Icons.email_outlined, color: isDark ? const Color(0xFF94A3B8) : AppColors.ink500, size: 18),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'EMAIL ADDRESS',
-                                  style: GoogleFonts.poppins(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
-                                    color: isDark ? const Color(0xFF64748B) : AppColors.ink500,
-                                    letterSpacing: 0.8,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  user.email,
-                                  style: GoogleFonts.poppins(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: isDark ? const Color(0xFFCBD5E1) : AppColors.textPrimary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 20),
-
-                      // Light/dark theme toggle setting
-                      Row(
-                        children: [
-                          Icon(Icons.dark_mode_outlined, color: isDark ? const Color(0xFF94A3B8) : AppColors.ink500, size: 18),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'THEME MODE',
-                                  style: GoogleFonts.poppins(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
-                                    color: isDark ? const Color(0xFF64748B) : AppColors.ink500,
-                                    letterSpacing: 0.8,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  isDark ? 'Dark Mode Active' : 'Light Mode Active',
-                                  style: GoogleFonts.poppins(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: isDark ? const Color(0xFFCBD5E1) : AppColors.textPrimary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          // Toggle switch
-                          Switch(
-                            value: themeCtrl.themeMode == ThemeMode.dark,
-                            activeColor: const Color(0xFF6366F1),
-                            onChanged: (val) {
-                              themeCtrl.toggleTheme(context);
-                            },
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 24),
-                      Divider(color: isDark ? const Color(0xFF2A2F45) : const Color(0xFFE2E8F0)),
-                      const SizedBox(height: 18),
-
-                      // My Progress Mockup Card (Only visible for Student)
-                      if (isStudent) ...[
-                        const StudentProgressCard(
-                          completedPct: 76,
-                          inProgressPct: 20,
-                          notStartedPct: 4,
-                          lecturesAttended: 12,
-                          assignmentsSubmitted: 5,
-                        ),
-                        const SizedBox(height: 32),
-                      ],
-
-                      // Done button
-                      AppButton(
-                        fullWidth: true,
-                        onPressed: () {
-                          // Update name on auth provider local state
-                          if (_nameCtrl.text.trim().isNotEmpty) {
-                            context.read<AuthProvider>().updateUserName(_nameCtrl.text.trim());
-                          }
-                          Navigator.maybePop(context);
-                        },
-                        child: const Text('Save Profile'),
                       ),
                     ],
                   ),
                 ),
-              ),
+                if (_uploading) ...[
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      value: _uploadProgress,
+                      minHeight: 3,
+                      backgroundColor: isDark ? const Color(0xFF1E243A) : const Color(0xFFE2E8F0),
+                      valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF6366F1)),
+                    ),
+                  ),
+                ],
+                
+                const SizedBox(height: 12),
+                
+                // Stats Tiles moved UP directly under the header card (~76px high)
+                SizedBox(
+                  height: 76,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _buildTintedStatCard(
+                          context,
+                          isStudent ? 'Courses' : 'Courses',
+                          isStudent
+                              ? (stats?['courses']?.toString() ?? '0')
+                              : (stats?['courses']?.toString() ?? '0'),
+                          Icons.school_rounded,
+                          const Color(0xFF6366F1),
+                          loading: _loadingStats && stats == null,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _buildTintedStatCard(
+                          context,
+                          isStudent ? 'Avg Progress' : 'Students',
+                          isStudent
+                              ? TweenAnimationBuilder<double>(
+                                  tween: Tween<double>(begin: 0, end: context.watch<StudentProgressProvider>().averageProgress),
+                                  duration: const Duration(milliseconds: 500),
+                                  builder: (context, val, _) => Text(
+                                    '${val.toStringAsFixed(0)}%',
+                                    style: GoogleFonts.plusJakartaSans(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.bold,
+                                      color: Theme.of(context).brightness == Brightness.dark ? Colors.white : AppColors.textPrimary,
+                                    ),
+                                  ),
+                                )
+                              : (stats?['students']?.toString() ?? '0'),
+                          isStudent ? Icons.trending_up_rounded : Icons.people_alt_rounded,
+                          const Color(0xFF10B981),
+                          loading: _loadingStats && stats == null,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _buildTintedStatCard(
+                          context,
+                          isStudent ? 'Attendance' : 'Revenue',
+                          isStudent
+                              ? '${stats?['attendance'] ?? 0}%'
+                              : _formatIndianCurrency(stats?['revenue']),
+                          isStudent ? Icons.calendar_today_rounded : Icons.monetization_on_rounded,
+                          const Color(0xFFF59E0B),
+                          loading: _loadingStats && stats == null,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                
+                _buildSectionHeader(context, 'Personal Info'),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.person_outline,
+                  label: 'Name',
+                  value: _name,
+                  onTap: () => _editField(
+                    label: 'Name',
+                    initialValue: _name,
+                    maxLength: 50,
+                    validator: (v) => (v == null || v.trim().length < 2 || v.trim().length > 50)
+                        ? 'Name must be between 2 and 50 characters'
+                        : null,
+                    onSave: (v) => setState(() {
+                      _name = v;
+                      _hasUnsavedChanges = true;
+                    }),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.phone_outlined,
+                  label: 'Phone',
+                  value: _phone ?? 'Not set',
+                  onTap: () => _editField(
+                    label: 'Phone',
+                    initialValue: _phone ?? '',
+                    keyboardType: TextInputType.phone,
+                    validator: (v) => (v != null && v.trim().isNotEmpty && !RegExp(r'^[6-9]\d{9}$').hasMatch(v.trim()))
+                        ? 'Enter a valid 10-digit Indian number'
+                        : null,
+                    onSave: (v) => setState(() {
+                      _phone = v.isEmpty ? null : v;
+                      _hasUnsavedChanges = true;
+                    }),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.cake_outlined,
+                  label: 'Date of Birth',
+                  value: _dob != null ? DateFormat('dd MMMM yyyy').format(_dob!) : 'Not set',
+                  onTap: _selectDateOfBirth,
+                ),
+                const SizedBox(height: 10),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.info_outline_rounded,
+                  label: 'About',
+                  value: _about,
+                  onTap: () => _editField(
+                    label: 'About',
+                    initialValue: _about,
+                    maxLength: 140,
+                    validator: (v) => (v != null && v.trim().length > 140)
+                        ? 'Bio/About must be at most 140 characters'
+                        : null,
+                    onSave: (v) => setState(() {
+                      _about = v;
+                      _hasUnsavedChanges = true;
+                    }),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.school_outlined,
+                  label: 'Qualification',
+                  value: _qualification ?? 'Not set',
+                  onTap: () => _editField(
+                    label: 'Qualification',
+                    initialValue: _qualification ?? '',
+                    validator: (v) => null,
+                    onSave: (v) => setState(() {
+                      _qualification = v.isEmpty ? null : v;
+                      _hasUnsavedChanges = true;
+                    }),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.business_outlined,
+                  label: 'Institution',
+                  value: _institution ?? 'Not set',
+                  onTap: () => _editField(
+                    label: 'Institution',
+                    initialValue: _institution ?? '',
+                    validator: (v) => null,
+                    onSave: (v) => setState(() {
+                      _institution = v.isEmpty ? null : v;
+                      _hasUnsavedChanges = true;
+                    }),
+                  ),
+                ),
+                
+                _buildSectionHeader(context, 'Settings'),
+                // Dark Mode inside flat card style
+                Material(
+                  color: isDark ? AppColors.darkSurface : AppColors.surface,
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
+                    child: Row(
+                      children: [
+                        _buildTintedIcon(Icons.dark_mode_outlined, Colors.purple),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'Dark Mode',
+                            style: GoogleFonts.inter(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                              color: isDark ? Colors.white70 : AppColors.textPrimary,
+                            ),
+                          ),
+                        ),
+                        Switch(
+                          value: themeCtrl.themeMode == ThemeMode.dark,
+                          activeColor: AppColors.primary,
+                          onChanged: (val) {
+                            themeCtrl.toggleTheme(context);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                // App Sounds switch
+                Material(
+                  color: isDark ? AppColors.darkSurface : AppColors.surface,
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
+                    child: Row(
+                      children: [
+                        _buildTintedIcon(Icons.volume_up_outlined, Colors.indigo),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'App sounds',
+                                style: GoogleFonts.inter(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: isDark ? Colors.white70 : AppColors.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'Play sounds for interactions and notifications',
+                                style: GoogleFonts.inter(
+                                  fontSize: 11.5,
+                                  color: AppColors.secondaryTextOf(context),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Switch(
+                          value: SoundService.soundEnabled,
+                          activeColor: AppColors.primary,
+                          onChanged: (val) {
+                            setState(() {});
+                            SoundService.setEnabled(val);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.lock_outline_rounded,
+                  label: 'Change Password',
+                  value: '••••••••',
+                  onTap: _showChangePasswordSheet,
+                ),
+                const SizedBox(height: 10),
+                _buildFlatListItem(
+                  context,
+                  icon: Icons.logout_rounded,
+                  label: 'Log out',
+                  value: '',
+                  onTap: () {
+                    context.read<AuthProvider>().logout();
+                    context.go('/login');
+                  },
+                  valueColor: AppColors.error,
+                ),
+                const SizedBox(height: 32),
+              ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTintedIcon(IconData icon, Color color) {
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: color.withAlpha(20),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Icon(icon, color: color, size: 18),
+    );
+  }
+
+  Widget _buildSectionHeader(BuildContext context, String title) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 16.0, bottom: 8.0, left: 4.0),
+      child: Text(
+        title.toUpperCase(),
+        style: GoogleFonts.inter(
+          fontSize: 13,
+          fontWeight: FontWeight.w700,
+          color: Theme.of(context).brightness == Brightness.dark
+              ? Colors.white54
+              : AppColors.textSecondary,
+          letterSpacing: 0.8,
+        ),
+      ),
+    );
+  }
+
+  String _formatIndianCurrency(dynamic val) {
+    if (val == null) return '₹0';
+    final amountDouble = (double.tryParse(val.toString()) ?? 0.0) / 100.0;
+    final format = NumberFormat.currency(
+      locale: 'en_IN',
+      symbol: '₹',
+      decimalDigits: amountDouble == amountDouble.toInt() ? 0 : 2,
+    );
+    return format.format(amountDouble);
+  }
+
+  Widget _buildTintedStatCard(
+      BuildContext context, String label, dynamic value, IconData icon, Color color,
+      {bool loading = false}) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: color.withAlpha(15),
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(
+          color: color.withAlpha(30),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 13, color: color),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.inter(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: isDark ? Colors.white54 : AppColors.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          loading
+              ? const Skeleton(height: 18, width: 45)
+              : (value is Widget
+                  ? value
+                  : FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        value.toString(),
+                        style: GoogleFonts.plusJakartaSans(
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold,
+                          color: isDark ? Colors.white : AppColors.textPrimary,
+                        ),
+                      ),
+                    )),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFlatListItem(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    required String value,
+    VoidCallback? onTap,
+    Color? valueColor,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Material(
+      color: isDark ? AppColors.darkSurface : AppColors.surface,
+      borderRadius: BorderRadius.circular(AppRadius.md),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
+          child: Row(
+            children: [
+              _buildTintedIcon(icon, AppColors.primary),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      label,
+                      style: GoogleFonts.inter(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: isDark ? Colors.white70 : AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        value,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.inter(
+                          fontSize: 13,
+                          color: valueColor ?? (isDark ? Colors.white38 : AppColors.textSecondary),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (onTap != null) ...[
+                const SizedBox(width: 8),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 18,
+                  color: isDark ? Colors.white30 : Colors.black26,
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -496,7 +1294,6 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 }
 
-/// Custom painted circular progress card from user mockup - Centered and Smaller.
 class StudentProgressCard extends StatelessWidget {
   final int completedPct;
   final int inProgressPct;
@@ -516,124 +1313,127 @@ class StudentProgressCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final totalProgress = completedPct + inProgressPct;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Text(
-          'My Progress',
-          style: GoogleFonts.poppins(
-            fontWeight: FontWeight.w800,
-            fontSize: 15.5,
-            color: isDark ? Colors.white : AppColors.textPrimary,
-          ),
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF161B2E).withOpacity(0.4) : Colors.white.withOpacity(0.7),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: isDark ? const Color(0xFF6366F1).withOpacity(0.2) : const Color(0xFFE2E8F0),
         ),
-        const SizedBox(height: 16),
-        // Centered Small progress ring and legends
-        Center(
-          child: Wrap(
-            spacing: 20,
-            runSpacing: 16,
-            alignment: WrapAlignment.center,
-            crossAxisAlignment: WrapCrossAlignment.center,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'MY COURSE PROGRESS',
+            style: GoogleFonts.poppins(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              color: isDark ? const Color(0xFF818CF8) : const Color(0xFF4F46E5),
+              letterSpacing: 1.0,
+            ),
+          ),
+          const SizedBox(height: 20),
+          Row(
             children: [
-              // Smaller Circular chart (80x80 size)
               SizedBox(
-                width: 80,
-                height: 80,
+                width: 90,
+                height: 90,
                 child: CustomPaint(
-                  painter: _CircularProgressPainter(
-                    progress: totalProgress / 100.0,
-                    isDark: isDark,
+                  painter: _ProgressChartPainter(
+                    completed: completedPct.toDouble(),
+                    inProgress: inProgressPct.toDouble(),
+                    notStarted: notStartedPct.toDouble(),
                   ),
                 ),
               ),
-              // Legends
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _legendItem('Completed', '$completedPct%', const Color(0xFF0038FF), true, isDark),
-                  const SizedBox(height: 6),
-                  _legendItem('In Progress', '$inProgressPct%', const Color(0xFF00D4FF), true, isDark),
-                  const SizedBox(height: 6),
-                  _legendItem('Not Started', '$notStartedPct%', const Color(0xFF6366F1), false, isDark),
-                ],
+              const SizedBox(width: 24),
+              Expanded(
+                child: Column(
+                  children: [
+                    _buildLegendItem(context, const Color(0xFF10B981), 'Completed', '$completedPct%'),
+                    const SizedBox(height: 8),
+                    _buildLegendItem(context, const Color(0xFF3B82F6), 'In Progress', '$inProgressPct%'),
+                    const SizedBox(height: 8),
+                    _buildLegendItem(context, const Color(0xFFEF4444), 'Not Started', '$notStartedPct%'),
+                  ],
+                ),
               ),
             ],
           ),
-        ),
-        const SizedBox(height: 20),
-        Divider(color: isDark ? const Color(0xFF2A2F45) : const Color(0xFFE2E8F0)),
-        const SizedBox(height: 14),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Lectures Attended',
-                  style: GoogleFonts.poppins(fontSize: 11, color: isDark ? Colors.white.withOpacity(0.5) : AppColors.ink500),
-                ),
-                Text(
-                  '$lecturesAttended Sessions',
-                  style: GoogleFonts.poppins(fontWeight: FontWeight.bold, fontSize: 13, color: const Color(0xFF00D4FF)),
-                ),
-              ],
-            ),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(
-                  'Assignments Done',
-                  style: GoogleFonts.poppins(fontSize: 11, color: isDark ? Colors.white.withOpacity(0.5) : AppColors.ink500),
-                ),
-                Text(
-                  '$assignmentsSubmitted Submissions',
-                  style: GoogleFonts.poppins(fontWeight: FontWeight.bold, fontSize: 13, color: const Color(0xFF6366F1)),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ],
+          const SizedBox(height: 20),
+          const Divider(height: 1),
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              _buildMetricItem(context, EduIcons.school, '$lecturesAttended Lectures', 'Attended'),
+              Container(width: 1, height: 30, color: isDark ? Colors.white10 : Colors.black12),
+              _buildMetricItem(context, Icons.assignment_rounded, '$assignmentsSubmitted Tasks', 'Submitted'),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _legendItem(String label, String val, Color color, bool filled, bool isDark) {
+  Widget _buildLegendItem(BuildContext context, Color color, String title, String value) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Row(
-      mainAxisSize: MainAxisSize.min,
       children: [
         Container(
           width: 10,
           height: 10,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: filled ? color : Colors.transparent,
-            border: Border.all(color: color, width: 2),
-          ),
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
         ),
         const SizedBox(width: 8),
-        SizedBox(
-          width: 90,
+        Expanded(
           child: Text(
-            label,
+            title,
             style: GoogleFonts.poppins(
-              fontSize: 11.5,
+              fontSize: 12.5,
               fontWeight: FontWeight.w600,
-              color: isDark ? Colors.white70 : AppColors.ink700,
+              color: isDark ? Colors.white70 : AppColors.textSecondary,
             ),
           ),
         ),
-        const SizedBox(width: 8),
         Text(
-          val,
+          value,
           style: GoogleFonts.poppins(
-            fontSize: 11.5,
-            fontWeight: FontWeight.bold,
+            fontSize: 13,
+            fontWeight: FontWeight.w800,
             color: isDark ? Colors.white : AppColors.textPrimary,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMetricItem(BuildContext context, IconData icon, String value, String label) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Column(
+      children: [
+        Row(
+          children: [
+            Icon(icon, size: 14, color: const Color(0xFF6366F1)),
+            const SizedBox(width: 6),
+            Text(
+              value,
+              style: GoogleFonts.poppins(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w800,
+                color: isDark ? Colors.white : AppColors.textPrimary,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          style: GoogleFonts.poppins(
+            fontSize: 11,
+            color: isDark ? Colors.white54 : AppColors.textSecondary,
           ),
         ),
       ],
@@ -641,86 +1441,79 @@ class StudentProgressCard extends StatelessWidget {
   }
 }
 
-class _CircularProgressPainter extends CustomPainter {
-  final double progress;
-  final bool isDark;
+class _ProgressChartPainter extends CustomPainter {
+  final double completed;
+  final double inProgress;
+  final double notStarted;
 
-  _CircularProgressPainter({required this.progress, required this.isDark});
+  _ProgressChartPainter({
+    required this.completed,
+    required this.inProgress,
+    required this.notStarted,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final strokeWidth = 6.0;
     final center = Offset(size.width / 2, size.height / 2);
-    final r = (size.width - strokeWidth) / 2;
+    final radius = size.width / 2;
+    const strokeWidth = 10.0;
+
+    final total = completed + inProgress + notStarted;
+    if (total == 0) return;
 
     final bgPaint = Paint()
-      ..color = isDark ? Colors.white.withOpacity(0.08) : const Color(0xFFF1F5F9)
-      ..strokeWidth = strokeWidth
-      ..style = PaintingStyle.stroke;
+      ..color = Colors.black12
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth;
+    canvas.drawCircle(center, radius - strokeWidth / 2, bgPaint);
 
-    final activePaint = Paint()
-      ..shader = const LinearGradient(
-        colors: [Color(0xFF0038FF), Color(0xFF8B5CF6)],
-      ).createShader(Rect.fromCircle(center: center, radius: r))
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round
-      ..style = PaintingStyle.stroke;
+    final rect = Rect.fromCircle(center: center, radius: radius - strokeWidth / 2);
+    var startAngle = -1.5708; // Start at top center (-90 degrees)
 
-    canvas.drawCircle(center, r, bgPaint);
+    // 1. Completed (Emerald)
+    if (completed > 0) {
+      final sweepAngle = (completed / total) * 6.28318;
+      final paint = Paint()
+        ..color = const Color(0xFF10B981)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+      canvas.drawArc(rect, startAngle, sweepAngle, false, paint);
+      startAngle += sweepAngle;
+    }
 
-    final sweepAngle = 2 * 3.14159 * progress;
-    canvas.drawArc(
-      Rect.fromCircle(center: center, radius: r),
-      -3.14159 / 2,
-      sweepAngle,
-      false,
-      activePaint,
-    );
+    // 2. In Progress (Blue)
+    if (inProgress > 0) {
+      final sweepAngle = (inProgress / total) * 6.28318;
+      final paint = Paint()
+        ..color = const Color(0xFF3B82F6)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+      canvas.drawArc(rect, startAngle, sweepAngle, false, paint);
+      startAngle += sweepAngle;
+    }
 
-    // Text Painter
-    final textPainter = TextPainter(
-      text: TextSpan(
-        children: [
-          TextSpan(
-            text: '${(progress * 100).toStringAsFixed(0)}%\n',
-            style: GoogleFonts.poppins(
-              fontSize: 14,
-              fontWeight: FontWeight.w800,
-              color: isDark ? Colors.white : AppColors.textPrimary,
-            ),
-          ),
-          TextSpan(
-            text: 'Completed',
-            style: GoogleFonts.poppins(
-              fontSize: 8.5,
-              fontWeight: FontWeight.w600,
-              color: isDark ? Colors.white30 : AppColors.ink400,
-            ),
-          ),
-        ],
-      ),
-      textAlign: TextAlign.center,
-      textDirection: TextDirection.ltr,
-    );
-    textPainter.layout();
-    textPainter.paint(
-      canvas,
-      center - Offset(textPainter.width / 2, textPainter.height / 2),
-    );
+    // 3. Not Started (Red)
+    if (notStarted > 0) {
+      final sweepAngle = (notStarted / total) * 6.28318;
+      final paint = Paint()
+        ..color = const Color(0xFFEF4444)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+      canvas.drawArc(rect, startAngle, sweepAngle, false, paint);
+    }
   }
 
   @override
-  bool shouldRepaint(_CircularProgressPainter old) =>
-      old.progress != progress || old.isDark != isDark;
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
 }
 
-/// Custom premium image cropper dialog using Flutter's canvas recording.
-/// Displays a high-fidelity glassmorphic crop window with interactive pan/zoom
-/// and exports a pixel-perfect 512x512 circular cropped profile picture.
 class _ImageCropperDialog extends StatefulWidget {
   final Uint8List imageBytes;
   final String filename;
-  final ValueChanged<Uint8List> onCropCompleted;
+  final void Function(Uint8List) onCropCompleted;
 
   const _ImageCropperDialog({
     required this.imageBytes,
@@ -737,65 +1530,57 @@ class _ImageCropperDialogState extends State<_ImageCropperDialog> {
   bool _cropping = false;
 
   Future<void> _executeCrop() async {
-    setState(() => _cropping = true);
+    setState(() {
+      _cropping = true;
+    });
+
     try {
-      // 1. Decode original image bytes
-      final codec = await ui.instantiateImageCodec(widget.imageBytes);
-      final frame = await codec.getNextFrame();
-      final image = frame.image;
+      final matrix = _transformController.value;
+      final decodedImage = await decodeImageFromList(widget.imageBytes);
 
-      // 2. Compute scale and crop viewport
-      final Matrix4 matrix = _transformController.value;
-      final double scale = matrix.getMaxScaleOnAxis();
-      final double translationX = matrix.entry(0, 3);
-      final double translationY = matrix.entry(1, 3);
-
-      // The crop window in the viewport is centered, sized 280x280.
-      // We map this viewport crop box back to the original image coordinates.
-      // Target viewport size of InteractiveViewer is 320x320.
-      const double viewportSize = 320.0;
-      const double cropSize = 280.0;
-      const double margin = (viewportSize - cropSize) / 2.0;
-
-      // Map viewport coordinates back to source image
-      // X = (viewport_x - translation_x) / scale
-      // Y = (viewport_y - translation_y) / scale
-      final double srcX = (margin - translationX) / scale;
-      final double srcY = (margin - translationY) / scale;
-      final double srcW = cropSize / scale;
-      final double srcH = cropSize / scale;
-
-      // Bound cropping rectangle to physical image boundaries
-      final double croppedX = srcX.clamp(0.0, image.width.toDouble());
-      final double croppedY = srcY.clamp(0.0, image.height.toDouble());
-      final double croppedW = srcW.clamp(10.0, image.width.toDouble() - croppedX);
-      final double croppedH = srcH.clamp(10.0, image.height.toDouble() - croppedY);
-
-      // 3. Render onto new high-res 512x512 canvas
       final pictureRecorder = ui.PictureRecorder();
       final canvas = Canvas(pictureRecorder);
-      final paint = Paint()
-        ..isAntiAlias = true
-        ..filterQuality = FilterQuality.high;
 
-      final srcRect = Rect.fromLTWH(croppedX, croppedY, croppedW, croppedH);
-      const dstRect = Rect.fromLTWH(0, 0, 512, 512);
+      const targetSize = 512.0;
+      canvas.drawColor(Colors.transparent, BlendMode.clear);
 
-      canvas.drawImageRect(image, srcRect, dstRect, paint);
+      final translation = matrix.getTranslation();
+      final scaleX = matrix.getRow(0).x;
 
-      // 4. Export cropped bytes as PNG
+      canvas.save();
+      canvas.translate(targetSize / 2, targetSize / 2);
+      canvas.clipPath(Path()..addOval(Rect.fromCircle(center: Offset.zero, radius: targetSize / 2)));
+      canvas.translate(-targetSize / 2, -targetSize / 2);
+
+      final containerRatio = 320.0 / targetSize;
+      final adjustedScale = scaleX / containerRatio;
+
+      final dx = (translation.x - (320 - adjustedScale * decodedImage.width) / 2) / containerRatio;
+      final dy = (translation.y - (320 - adjustedScale * decodedImage.height) / 2) / containerRatio;
+
+      canvas.translate(dx, dy);
+      canvas.scale(adjustedScale);
+
+      canvas.drawImage(decodedImage, Offset.zero, Paint()..filterQuality = ui.FilterQuality.high);
+      canvas.restore();
+
       final picture = pictureRecorder.endRecording();
-      final croppedImage = await picture.toImage(512, 512);
-      final byteData = await croppedImage.toByteData(format: ui.ImageByteFormat.png);
+      final img = await picture.toImage(targetSize.toInt(), targetSize.toInt());
+      final byteData = await img.toByteData(format: ui.ImageByteFormat.png);
 
       if (byteData != null) {
-        widget.onCropCompleted(byteData.buffer.asUint8List());
+        final croppedBytes = byteData.buffer.asUint8List();
+        widget.onCropCompleted(croppedBytes);
+        if (mounted) Navigator.pop(context);
       }
-      if (mounted) Navigator.pop(context);
     } catch (e) {
-      toast.error('Cropping failed: ${e.toString()}');
+      toast.error('Error cropping image: $e');
     } finally {
-      if (mounted) setState(() => _cropping = false);
+      if (mounted) {
+        setState(() {
+          _cropping = false;
+        });
+      }
     }
   }
 
@@ -835,7 +1620,6 @@ class _ImageCropperDialogState extends State<_ImageCropperDialog> {
           ),
           const SizedBox(height: 18),
           
-          // Crop Viewport Container
           ClipRRect(
             borderRadius: BorderRadius.circular(16),
             child: SizedBox(
@@ -843,7 +1627,6 @@ class _ImageCropperDialogState extends State<_ImageCropperDialog> {
               height: 320,
               child: Stack(
                 children: [
-                  // Interactive Image Viewer
                   Positioned.fill(
                     child: Container(
                       color: isDark ? const Color(0xFF0F1322) : const Color(0xFFF1F5F9),
@@ -859,8 +1642,6 @@ class _ImageCropperDialogState extends State<_ImageCropperDialog> {
                       ),
                     ),
                   ),
-
-                  // Circular Overlay Mask
                   Positioned.fill(
                     child: IgnorePointer(
                       child: CustomPaint(
@@ -874,7 +1655,6 @@ class _ImageCropperDialogState extends State<_ImageCropperDialog> {
           ),
           const SizedBox(height: 14),
 
-          // Output metadata display
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
@@ -914,7 +1694,6 @@ class _ImageCropperDialogState extends State<_ImageCropperDialog> {
   }
 }
 
-/// Custom painter to draw semi-transparent mask with clear circle in the middle.
 class _CropMaskPainter extends CustomPainter {
   final bool isDark;
   _CropMaskPainter({required this.isDark});
@@ -931,9 +1710,8 @@ class _CropMaskPainter extends CustomPainter {
       ..style = PaintingStyle.stroke;
 
     final center = Offset(size.width / 2, size.height / 2);
-    const radius = 140.0; // matching 280px diameter crop circle
+    const radius = 140.0;
 
-    // Draw dark mask path with a cutout circle
     canvas.drawPath(
       Path.combine(
         PathOperation.difference,
@@ -943,7 +1721,6 @@ class _CropMaskPainter extends CustomPainter {
       maskPaint,
     );
 
-    // Draw neon border around circular cutout
     canvas.drawCircle(center, radius, borderPaint);
   }
 

@@ -58,6 +58,7 @@ class AttendanceRecord {
 }
 
 class AttendanceSession {
+  final String courseId;
   final int sessionDurationSec;
   final int presentCount;
   final int partialCount;
@@ -67,6 +68,7 @@ class AttendanceSession {
   final List<AttendanceRecord> roster;
 
   AttendanceSession({
+    required this.courseId,
     required this.sessionDurationSec,
     required this.presentCount,
     required this.partialCount,
@@ -78,6 +80,7 @@ class AttendanceSession {
 
   factory AttendanceSession.fromJson(Map<String, dynamic> json) {
     return AttendanceSession(
+      courseId: json['courseId']?.toString() ?? '',
       sessionDurationSec: int.tryParse(json['sessionDurationSec']?.toString() ?? '') ?? 0,
       presentCount: int.tryParse(json['presentCount']?.toString() ?? '') ?? 0,
       partialCount: int.tryParse(json['partialCount']?.toString() ?? '') ?? 0,

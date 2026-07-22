@@ -1,6 +1,7 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
 
 import '../models/models.dart';
@@ -13,11 +14,11 @@ import '../widgets/app_button.dart';
 import '../widgets/aurora_background.dart';
 import '../widgets/avatar.dart';
 import '../widgets/badge.dart';
-import '../widgets/glass_card.dart';
 import '../widgets/shared_widgets.dart' hide AppBadge, BadgeTone;
 import '../widgets/navbar.dart';
 import '../widgets/spinner.dart';
 import '../widgets/toast.dart';
+import '../services/socket_service.dart';
 
 /// Course detail + enrollment + curriculum.
 class CourseDetailPage extends StatefulWidget {
@@ -40,6 +41,25 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
   void initState() {
     super.initState();
     _load();
+    _listenSocket();
+  }
+
+  void _listenSocket() {
+    try {
+      getSocket().on('enrollment:changed', (_) {
+        if (mounted) _load();
+      });
+    } catch (e) {
+      debugPrint('[Socket] CourseDetailPage error: $e');
+    }
+  }
+
+  @override
+  void dispose() {
+    try {
+      getSocket().off('enrollment:changed');
+    } catch (_) {}
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -149,11 +169,12 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     if (_loading) {
-      return const AppScaffold(body: Center(child: Spinner(size: 32)));
+      return const Scaffold(body: Center(child: Spinner(size: 32)));
     }
     if (_course == null) {
-      return const AppScaffold(
+      return const Scaffold(
         body: Center(child: Text('Course not found.')),
       );
     }
@@ -199,59 +220,53 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
           ),
           borderRadius: BorderRadius.circular(AppRadius.lg),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
             decoration: BoxDecoration(
-              color: AppColors.surface,
+              color: AppColors.surfaceOf(context),
               borderRadius: BorderRadius.circular(AppRadius.lg),
-              border: Border.all(color: AppColors.line),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.04),
-                  blurRadius: 8,
-                  offset: const Offset(0, 2),
-                ),
-              ],
+              border: Border.all(color: AppColors.borderOf(context)),
+              boxShadow: AppShadows.card,
             ),
             child: Row(
               children: [
                 Container(
-                  width: 56,
-                  height: 56,
+                  width: 48,
+                  height: 48,
                   decoration: BoxDecoration(
                     color: iconBg,
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(14),
                   ),
-                  child: Icon(icon, color: Colors.white, size: 28),
+                  child: Icon(icon, color: Colors.white, size: 24),
                 ),
-                const SizedBox(width: 16),
+                const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         '${list.length}',
-                        style: const TextStyle(
-                          fontSize: 28,
+                        style: TextStyle(
+                          fontSize: 24,
                           fontWeight: FontWeight.w800,
-                          color: AppColors.ink700,
+                          color: AppColors.primaryTextOf(context),
                           height: 1.1,
                         ),
                       ),
                       Text(
                         title,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          color: AppColors.ink400,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: AppColors.secondaryTextOf(context),
                           fontWeight: FontWeight.w500,
                         ),
                       ),
                     ],
                   ),
                 ),
-                const Icon(
+                Icon(
                   Icons.arrow_forward_ios_rounded,
-                  color: AppColors.ink300,
-                  size: 18,
+                  color: AppColors.secondaryTextOf(context),
+                  size: 16,
                 ),
               ],
             ),
@@ -291,7 +306,21 @@ class _CourseDetailPageState extends State<CourseDetailPage> {
         ),
     ];
 
-    return AppScaffold(
+    return Scaffold(
+      backgroundColor: isDark ? AppColors.darkBackground : AppColors.background,
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF6366F1), // matching brand gradient start color
+        foregroundColor: Colors.white,
+        elevation: 0,
+        leading: const BackButton(),
+        title: Text(
+          c.title,
+          style: GoogleFonts.poppins(
+            fontWeight: FontWeight.w800,
+            fontSize: 18,
+          ),
+        ),
+      ),
       body: AuroraBackground(
         child: SingleChildScrollView(
         child: Center(
@@ -475,8 +504,8 @@ class _LectureListPage extends StatelessWidget {
     return Scaffold(
       backgroundColor: AppColors.canvas,
       appBar: AppBar(
-        backgroundColor: AppColors.surface,
-        foregroundColor: AppColors.ink700,
+        backgroundColor: AppColors.surfaceOf(context),
+        foregroundColor: AppColors.primaryTextOf(context),
         elevation: 0,
         surfaceTintColor: Colors.transparent,
         centerTitle: false,
@@ -620,6 +649,12 @@ class _LectureListPage extends StatelessWidget {
                                         fontSize: 10,
                                         fontWeight: FontWeight.w700,
                                         letterSpacing: 0.5)),
+                              )
+                            else if (l.completed)
+                              const Icon(
+                                Icons.check_circle_rounded,
+                                color: Colors.green,
+                                size: 20,
                               )
                             else
                               Icon(

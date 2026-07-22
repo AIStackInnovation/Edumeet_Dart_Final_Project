@@ -7,6 +7,7 @@ class Assignment {
   final String title;
   final String instructions;
   final String? attachmentUrl;
+  final String? attachmentName;
   final DateTime deadline;
   final int maxMarks;
   final bool allowLate;
@@ -22,6 +23,7 @@ class Assignment {
     required this.title,
     required this.instructions,
     this.attachmentUrl,
+    this.attachmentName,
     required this.deadline,
     required this.maxMarks,
     required this.allowLate,
@@ -39,6 +41,7 @@ class Assignment {
       title: json['title']?.toString() ?? '',
       instructions: json['instructions']?.toString() ?? '',
       attachmentUrl: json['attachmentUrl']?.toString(),
+      attachmentName: json['attachmentName']?.toString(),
       deadline: DateTime.parse(json['deadline']?.toString() ?? DateTime.now().toIso8601String()),
       maxMarks: int.tryParse(json['maxMarks']?.toString() ?? '') ?? 100,
       allowLate: json['allowLate'] != false,
@@ -63,6 +66,7 @@ class Submission {
   final String fileName;
   final DateTime submittedAt;
   final String status;
+  final bool isLate;
   final int? grade;
   final String? feedback;
   final DateTime? gradedAt;
@@ -76,6 +80,7 @@ class Submission {
     required this.fileName,
     required this.submittedAt,
     required this.status,
+    this.isLate = false,
     this.grade,
     this.feedback,
     this.gradedAt,
@@ -91,6 +96,7 @@ class Submission {
       fileName: json['fileName']?.toString() ?? '',
       submittedAt: DateTime.parse(json['submittedAt']?.toString() ?? DateTime.now().toIso8601String()),
       status: json['status']?.toString() ?? 'submitted',
+      isLate: json['isLate'] == true,
       grade: int.tryParse(json['grade']?.toString() ?? ''),
       feedback: json['feedback']?.toString(),
       gradedAt: json['gradedAt'] != null ? DateTime.tryParse(json['gradedAt'].toString()) : null,

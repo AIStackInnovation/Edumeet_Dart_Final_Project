@@ -185,6 +185,12 @@ class User {
   final Role role;
   final String? avatarColor;
   final String? avatarUrl;
+  final String about;
+  final String? phone;
+  final DateTime? dateOfBirth;
+  final String? qualification;
+  final String? institution;
+  final Map<String, dynamic>? stats;
 
   User({
     required this.id,
@@ -193,6 +199,12 @@ class User {
     required this.role,
     this.avatarColor,
     this.avatarUrl,
+    this.about = 'Hey there! I am using EduMeet.',
+    this.phone,
+    this.dateOfBirth,
+    this.qualification,
+    this.institution,
+    this.stats,
   });
 
   factory User.fromJson(Map<String, dynamic> j) => User(
@@ -202,6 +214,14 @@ class User {
         role: roleFromString(j['role']?.toString()),
         avatarColor: j['avatarColor']?.toString(),
         avatarUrl: j['avatarUrl']?.toString(),
+        about: j['about']?.toString() ?? 'Hey there! I am using EduMeet.',
+        phone: j['phone']?.toString(),
+        dateOfBirth: j['dateOfBirth'] != null
+            ? DateTime.tryParse(j['dateOfBirth'].toString())
+            : null,
+        qualification: j['qualification']?.toString(),
+        institution: j['institution']?.toString(),
+        stats: j['stats'] is Map ? Map<String, dynamic>.from(j['stats'] as Map) : null,
       );
 }
 
@@ -209,13 +229,15 @@ class Teacher {
   final String id;
   final String name;
   final String? avatarColor;
+  final String? avatarUrl;
 
-  Teacher({required this.id, required this.name, this.avatarColor});
+  Teacher({required this.id, required this.name, this.avatarColor, this.avatarUrl});
 
   factory Teacher.fromJson(Map<String, dynamic> j) => Teacher(
         id: j['id']?.toString() ?? '',
         name: j['name']?.toString() ?? '',
         avatarColor: j['avatarColor']?.toString(),
+        avatarUrl: j['avatarUrl']?.toString(),
       );
 }
 
@@ -236,6 +258,7 @@ class Lecture {
   final DateTime? createdAt;
   final bool? locked;
   final bool hasAttendance;
+  final bool completed;
 
   Lecture({
     required this.id,
@@ -254,6 +277,7 @@ class Lecture {
     this.createdAt,
     this.locked,
     this.hasAttendance = false,
+    this.completed = false,
   });
 
   factory Lecture.fromJson(Map<String, dynamic> j) => Lecture(
@@ -273,6 +297,7 @@ class Lecture {
         createdAt: _parseDate(j['createdAt']),
         locked: j['locked'] is bool ? j['locked'] as bool : null,
         hasAttendance: j['hasAttendance'] == true,
+        completed: j['completed'] == true,
       );
 }
 
@@ -326,6 +351,7 @@ class Course {
   final List<Lecture> lectures;
   final CourseCount? count;
   final List<CourseStudent> students;
+  final int? revenueThisMonth;
 
   // ── Subscription fields ──────────────────────────────────────────────────
   final SubscriptionType subscriptionType;
@@ -351,6 +377,7 @@ class Course {
     this.lectures = const [],
     this.count,
     this.students = const [],
+    this.revenueThisMonth,
     this.subscriptionType = SubscriptionType.paid,
     this.validityDays = 30,
     this.renewalPolicy = RenewalPolicy.enabled,
@@ -394,6 +421,7 @@ class Course {
                 .map(CourseStudent.fromJson)
                 .toList() ??
             const [],
+        revenueThisMonth: _safeInt(j['revenueThisMonth']),
         subscriptionType: subscriptionTypeFromString(j['subscriptionType']?.toString()),
         validityDays: _safeInt(j['validityDays']),
         renewalPolicy: renewalPolicyFromString(j['renewalPolicy']?.toString()),
@@ -416,6 +444,12 @@ class Enrollment {
   final int renewCount;
   final int lastPaymentAmount;
   final User? student;
+  final String? planId;
+  final CoursePlan? plan;
+  final int completedLectures;
+  final int totalLectures;
+  final String? lastWatchedLectureId;
+  final bool completed;
 
   Enrollment({
     required this.id,
@@ -429,6 +463,12 @@ class Enrollment {
     this.renewCount = 0,
     this.lastPaymentAmount = 0,
     this.student,
+    this.planId,
+    this.plan,
+    this.completedLectures = 0,
+    this.totalLectures = 0,
+    this.lastWatchedLectureId,
+    this.completed = false,
   });
 
   // ── Computed subscription/expiry helpers ────────────────────────────────
@@ -482,6 +522,14 @@ class Enrollment {
         student: j['student'] != null
             ? User.fromJson(j['student'] as Map<String, dynamic>)
             : null,
+        planId: j['planId']?.toString(),
+        plan: j['plan'] != null
+            ? CoursePlan.fromJson(j['plan'] as Map<String, dynamic>)
+            : null,
+        completedLectures: _safeInt(j['completedLectures']) ?? 0,
+        totalLectures: _safeInt(j['totalLectures']) ?? 0,
+        lastWatchedLectureId: j['lastWatchedLectureId']?.toString(),
+        completed: j['completed'] == true,
       );
 }
 
@@ -533,4 +581,54 @@ double? _safeDouble(dynamic v) {
   if (v == null) return null;
   if (v is num) return v.toDouble();
   return double.tryParse(v.toString());
+}
+
+class CoursePlan {
+  final String id;
+  final String courseId;
+  final String durationKey; // '1m' | '3m' | '6m' | '12m' | 'lifetime'
+  final int? durationDays;
+  final int pricePaise;
+  final int discountPercent;
+  final bool isEnabled;
+
+  CoursePlan({
+    required this.id,
+    required this.courseId,
+    required this.durationKey,
+    this.durationDays,
+    required this.pricePaise,
+    required this.discountPercent,
+    required this.isEnabled,
+  });
+
+  factory CoursePlan.fromJson(Map<String, dynamic> j) => CoursePlan(
+        id: j['id']?.toString() ?? '',
+        courseId: j['courseId']?.toString() ?? '',
+        durationKey: j['durationKey']?.toString() ?? '',
+        durationDays: _safeInt(j['durationDays']),
+        pricePaise: _safeInt(j['pricePaise']) ?? 0,
+        discountPercent: _safeInt(j['discountPercent']) ?? 0,
+        isEnabled: j['isEnabled'] == true,
+      );
+
+  double get price => pricePaise / 100.0;
+  double get discountedPrice => price * (1 - discountPercent / 100.0);
+
+  String get label {
+    switch (durationKey) {
+      case '1m':
+        return '1 Month';
+      case '3m':
+        return '3 Months';
+      case '6m':
+        return '6 Months';
+      case '12m':
+        return '12 Months';
+      case 'lifetime':
+        return 'Lifetime';
+      default:
+        return durationKey;
+    }
+  }
 }

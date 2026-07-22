@@ -11,7 +11,6 @@ import '../widgets/aurora_background.dart';
 import '../widgets/badge.dart';
 import '../widgets/glass_card.dart';
 import '../widgets/navbar.dart';
-import '../widgets/particle_background.dart';
 import '../widgets/spinner.dart';
 import '../widgets/toast.dart';
 
@@ -67,9 +66,22 @@ class _ExpiredSubscriptionPageState extends State<ExpiredSubscriptionPage> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isMobile = MediaQuery.sizeOf(context).width < 600;
 
-    return AppScaffold(
+    return Scaffold(
+      backgroundColor: isDark ? AppColors.darkBackground : AppColors.background,
+      appBar: AppBar(
+        backgroundColor: isDark ? AppColors.darkSurface : AppColors.surface,
+        foregroundColor: isDark ? Colors.white : AppColors.textPrimary,
+        elevation: 0.5,
+        leading: const BackButton(),
+        title: Text(
+          'Subscription Expired',
+          style: GoogleFonts.poppins(
+            fontWeight: FontWeight.w800,
+            fontSize: 18,
+          ),
+        ),
+      ),
       body: AuroraBackground(
-        child: ParticleBackground(
           child: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
@@ -197,7 +209,6 @@ class _ExpiredSubscriptionPageState extends State<ExpiredSubscriptionPage> {
             ),
           ),
         ),
-      ),
     );
   }
 

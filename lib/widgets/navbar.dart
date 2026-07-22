@@ -1,28 +1,44 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
+import 'app_logo.dart';
+import '../services/sound_service.dart';
 
 import '../models/models.dart';
 import '../services/auth_provider.dart';
 import '../theme/app_theme.dart';
 import '../theme/breakpoints.dart';
-import '../theme/motion.dart';
 import '../theme/responsive.dart';
 import '../theme/theme_controller.dart';
 import 'avatar.dart';
 import 'notification_bell.dart';
 import 'app_button.dart';
+import 'toast.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AppScaffold — THE responsive layout shell
 // ─────────────────────────────────────────────────────────────────────────────
 
-class AppScaffold extends StatelessWidget {
+class AppScaffold extends StatefulWidget {
   final Widget body;
   final Color? background;
+  final StatefulNavigationShell? navigationShell;
 
-  const AppScaffold({super.key, required this.body, this.background});
+  const AppScaffold({
+    super.key,
+    required this.body,
+    this.background,
+    this.navigationShell,
+  });
+
+  @override
+  State<AppScaffold> createState() => _AppScaffoldState();
+}
+
+class _AppScaffoldState extends State<AppScaffold> {
+  DateTime? _lastBackTime;
 
   @override
   Widget build(BuildContext context) {
@@ -39,31 +55,59 @@ class AppScaffold extends StatelessWidget {
     final isMobile = Responsive.isMobile(context);
     final isTablet = Responsive.isTablet(context);
 
+    Widget mainScaffold;
     if (isMobile) {
-      return _MobileLayout(
-        body: body,
-        background: background,
+      mainScaffold = _MobileLayout(
+        body: widget.body,
+        background: widget.background,
         user: user,
         isTeacher: isTeacher,
         location: location,
+        navigationShell: widget.navigationShell,
       );
     } else if (isTablet) {
-      return _TabletLayout(
-        body: body,
-        background: background,
+      mainScaffold = _TabletLayout(
+        body: widget.body,
+        background: widget.background,
         user: user,
         isTeacher: isTeacher,
         location: location,
+        navigationShell: widget.navigationShell,
       );
     } else {
-      return _DesktopLayout(
-        body: body,
-        background: background,
+      mainScaffold = _DesktopLayout(
+        body: widget.body,
+        background: widget.background,
         user: user,
         isTeacher: isTeacher,
         location: location,
+        navigationShell: widget.navigationShell,
       );
     }
+
+    if (widget.navigationShell != null) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, result) async {
+          if (didPop) return;
+          final currentIndex = widget.navigationShell!.currentIndex;
+          if (currentIndex != 0) {
+            widget.navigationShell!.goBranch(0);
+          } else {
+            final now = DateTime.now();
+            if (_lastBackTime == null || now.difference(_lastBackTime!) > const Duration(seconds: 2)) {
+              _lastBackTime = now;
+              toast.info('Press back again to exit');
+            } else {
+              await SystemNavigator.pop();
+            }
+          }
+        },
+        child: mainScaffold,
+      );
+    }
+
+    return mainScaffold;
   }
 }
 
@@ -77,6 +121,7 @@ class _MobileLayout extends StatelessWidget {
   final User? user;
   final bool isTeacher;
   final String location;
+  final StatefulNavigationShell? navigationShell;
 
   const _MobileLayout({
     required this.body,
@@ -84,6 +129,7 @@ class _MobileLayout extends StatelessWidget {
     required this.user,
     required this.isTeacher,
     required this.location,
+    this.navigationShell,
   });
 
   @override
@@ -91,12 +137,13 @@ class _MobileLayout extends StatelessWidget {
     return Scaffold(
       backgroundColor: background ?? AppColors.background,
       appBar: _MobileAppBar(user: user, isMobile: true),
-      drawer: _AppDrawer(user: user, isTeacher: isTeacher, location: location),
+      drawer: _AppDrawer(user: user, isTeacher: isTeacher, location: location, navigationShell: navigationShell),
       body: body,
       bottomNavigationBar: _MobileBottomNav(
         user: user,
         isTeacher: isTeacher,
         location: location,
+        navigationShell: navigationShell,
       ),
     );
   }
@@ -112,6 +159,7 @@ class _TabletLayout extends StatelessWidget {
   final User? user;
   final bool isTeacher;
   final String location;
+  final StatefulNavigationShell? navigationShell;
 
   const _TabletLayout({
     required this.body,
@@ -119,6 +167,7 @@ class _TabletLayout extends StatelessWidget {
     required this.user,
     required this.isTeacher,
     required this.location,
+    this.navigationShell,
   });
 
   @override
@@ -126,7 +175,7 @@ class _TabletLayout extends StatelessWidget {
     return Scaffold(
       backgroundColor: background ?? AppColors.background,
       appBar: _MobileAppBar(user: user, isMobile: false),
-      drawer: _AppDrawer(user: user, isTeacher: isTeacher, location: location),
+      drawer: _AppDrawer(user: user, isTeacher: isTeacher, location: location, navigationShell: navigationShell),
       body: Row(
         children: [
           Expanded(child: body),
@@ -146,6 +195,7 @@ class _DesktopLayout extends StatelessWidget {
   final User? user;
   final bool isTeacher;
   final String location;
+  final StatefulNavigationShell? navigationShell;
 
   const _DesktopLayout({
     required this.body,
@@ -153,6 +203,7 @@ class _DesktopLayout extends StatelessWidget {
     required this.user,
     required this.isTeacher,
     required this.location,
+    this.navigationShell,
   });
 
   @override
@@ -165,6 +216,7 @@ class _DesktopLayout extends StatelessWidget {
             user: user,
             isTeacher: isTeacher,
             location: location,
+            navigationShell: navigationShell,
           ),
           Expanded(
             child: Column(
@@ -188,11 +240,13 @@ class _AppDrawer extends StatelessWidget {
   final User? user;
   final bool isTeacher;
   final String location;
+  final StatefulNavigationShell? navigationShell;
 
   const _AppDrawer({
     required this.user,
     required this.isTeacher,
     required this.location,
+    this.navigationShell,
   });
 
   @override
@@ -237,40 +291,56 @@ class _AppDrawer extends StatelessWidget {
                   _SidebarItem(
                     icon: Icons.explore_rounded,
                     label: 'Catalog',
-                    active: location.startsWith('/catalog'),
+                    active: navigationShell != null ? navigationShell!.currentIndex == 1 : location.startsWith('/catalog'),
                     onTap: () {
                       Navigator.pop(context);
-                      context.go('/catalog');
+                      if (navigationShell != null) {
+                        navigationShell!.goBranch(1);
+                      } else {
+                        context.go('/catalog');
+                      }
                     },
                   ),
                   if (user != null && !isTeacher)
                     _SidebarItem(
                       icon: Icons.library_books_rounded,
                       label: 'Library',
-                      active: location.startsWith('/library'),
+                      active: navigationShell != null ? navigationShell!.currentIndex == 2 : location.startsWith('/library'),
                       onTap: () {
                         Navigator.pop(context);
-                        context.go('/library');
+                        if (navigationShell != null) {
+                          navigationShell!.goBranch(2);
+                        } else {
+                          context.go('/library');
+                        }
                       },
                     ),
                   if (isTeacher)
                     _SidebarItem(
                       icon: Icons.dashboard_rounded,
                       label: 'Dashboard',
-                      active: location.startsWith('/teach'),
+                      active: navigationShell != null ? navigationShell!.currentIndex == 3 : location.startsWith('/teach'),
                       onTap: () {
                         Navigator.pop(context);
-                        context.go('/teach');
+                        if (navigationShell != null) {
+                          navigationShell!.goBranch(3);
+                        } else {
+                          context.go('/teach');
+                        }
                       },
                     ),
                   if (user != null) ...[
                     _SidebarItem(
                       icon: Icons.notifications_none_rounded,
                       label: 'Notifications',
-                      active: location.startsWith('/notifications'),
+                      active: navigationShell != null ? navigationShell!.currentIndex == 4 : location.startsWith('/notifications'),
                       onTap: () {
                         Navigator.pop(context);
-                        context.go('/notifications');
+                        if (navigationShell != null) {
+                          navigationShell!.goBranch(4);
+                        } else {
+                          context.go('/notifications');
+                        }
                       },
                     ),
                     _SidebarItem(
@@ -279,7 +349,7 @@ class _AppDrawer extends StatelessWidget {
                       active: location.startsWith('/assignments'),
                       onTap: () {
                         Navigator.pop(context);
-                        context.go('/assignments');
+                        context.push('/assignments');
                       },
                     ),
                     _SidebarItem(
@@ -288,7 +358,7 @@ class _AppDrawer extends StatelessWidget {
                       active: location.startsWith('/subscriptions'),
                       onTap: () {
                         Navigator.pop(context);
-                        context.go('/subscriptions');
+                        context.push('/subscriptions');
                       },
                     ),
                     _SidebarItem(
@@ -297,7 +367,16 @@ class _AppDrawer extends StatelessWidget {
                       active: location.startsWith('/workspace'),
                       onTap: () {
                         Navigator.pop(context);
-                        context.go('/workspace');
+                        context.push('/workspace');
+                      },
+                    ),
+                    _SidebarItem(
+                      icon: Icons.person_outline_rounded,
+                      label: 'My Profile',
+                      active: location.startsWith('/profile'),
+                      onTap: () {
+                        Navigator.pop(context);
+                        context.push('/profile');
                       },
                     ),
                     if (isTeacher)
@@ -307,7 +386,7 @@ class _AppDrawer extends StatelessWidget {
                         active: location.startsWith('/teach/attendance'),
                         onTap: () {
                           Navigator.pop(context);
-                          context.go('/teach/attendance');
+                          context.push('/teach/attendance');
                         },
                       ),
                   ],
@@ -347,9 +426,14 @@ class _AppDrawer extends StatelessWidget {
                     IconButton(
                       icon: const Icon(Icons.logout_rounded, color: AppColors.error),
                       onPressed: () async {
-                        Navigator.pop(context);
-                        await context.read<AuthProvider>().logout();
-                        if (context.mounted) context.go('/');
+                        final confirm = await _showLogoutConfirmationDialog(context);
+                        if (confirm) {
+                          if (context.mounted) {
+                            Navigator.pop(context);
+                            await context.read<AuthProvider>().logout();
+                            if (context.mounted) context.go('/');
+                          }
+                        }
                       },
                     ),
                   ],
@@ -371,11 +455,13 @@ class _DesktopSidebar extends StatelessWidget {
   final User? user;
   final bool isTeacher;
   final String location;
+  final StatefulNavigationShell? navigationShell;
 
   const _DesktopSidebar({
     required this.user,
     required this.isTeacher,
     required this.location,
+    this.navigationShell,
   });
 
   @override
@@ -401,30 +487,44 @@ class _DesktopSidebar extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
               child: InkWell(
-                onTap: () => context.go('/'),
+                onTap: () {
+                  if (navigationShell != null) {
+                    navigationShell!.goBranch(0);
+                  } else {
+                    context.go('/home');
+                  }
+                },
                 borderRadius: BorderRadius.circular(8),
                 child: Row(
                   children: [
-                    Container(
-                      width: 32,
-                      height: 32,
-                      decoration: BoxDecoration(
-                        gradient: kBrandGradient,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      alignment: Alignment.center,
-                      child: const Icon(Icons.school_rounded, color: Colors.white, size: 16),
-                    ),
+                    const AppLogo(size: 32),
                     const SizedBox(width: 10),
-                    const Flexible(
-                      child: Text(
-                        'EduMeet',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 0.2,
-                        ),
+                    Flexible(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Edu',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800,
+                              color: isDark ? const Color(0xFFE5E9F2) : const Color(0xFF0F172A),
+                              fontFamily: GoogleFonts.inter().fontFamily,
+                            ),
+                          ),
+                          ShaderMask(
+                            shaderCallback: (bounds) => kBrandGradient.createShader(bounds),
+                            child: Text(
+                              'Meet',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white,
+                                fontFamily: GoogleFonts.inter().fontFamily,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -438,54 +538,84 @@ class _DesktopSidebar extends StatelessWidget {
                   _SidebarItem(
                     icon: Icons.explore_rounded,
                     label: 'Catalog',
-                    active: location.startsWith('/catalog'),
-                    onTap: () => context.go('/catalog'),
+                    active: navigationShell != null ? navigationShell!.currentIndex == 1 : location.startsWith('/catalog'),
+                    onTap: () {
+                      if (navigationShell != null) {
+                        navigationShell!.goBranch(1);
+                      } else {
+                        context.go('/catalog');
+                      }
+                    },
                   ),
                   if (user != null && !isTeacher)
                     _SidebarItem(
                       icon: Icons.library_books_rounded,
                       label: 'Library',
-                      active: location.startsWith('/library'),
-                      onTap: () => context.go('/library'),
+                      active: navigationShell != null ? navigationShell!.currentIndex == 2 : location.startsWith('/library'),
+                      onTap: () {
+                        if (navigationShell != null) {
+                          navigationShell!.goBranch(2);
+                        } else {
+                          context.go('/library');
+                        }
+                      },
                     ),
                   if (isTeacher)
                     _SidebarItem(
                       icon: Icons.dashboard_rounded,
                       label: 'Dashboard',
-                      active: location.startsWith('/teach'),
-                      onTap: () => context.go('/teach'),
+                      active: navigationShell != null ? navigationShell!.currentIndex == 3 : location.startsWith('/teach'),
+                      onTap: () {
+                        if (navigationShell != null) {
+                          navigationShell!.goBranch(3);
+                        } else {
+                          context.go('/teach');
+                        }
+                      },
                     ),
                   if (user != null) ...[
                     _SidebarItem(
                       icon: Icons.notifications_none_rounded,
                       label: 'Notifications',
-                      active: location.startsWith('/notifications'),
-                      onTap: () => context.go('/notifications'),
+                      active: navigationShell != null ? navigationShell!.currentIndex == 4 : location.startsWith('/notifications'),
+                      onTap: () {
+                        if (navigationShell != null) {
+                          navigationShell!.goBranch(4);
+                        } else {
+                          context.go('/notifications');
+                        }
+                      },
                     ),
                     _SidebarItem(
                       icon: Icons.assignment_rounded,
                       label: 'Assignments',
                       active: location.startsWith('/assignments'),
-                      onTap: () => context.go('/assignments'),
+                      onTap: () => context.push('/assignments'),
                     ),
                     _SidebarItem(
                       icon: Icons.subscriptions_rounded,
                       label: 'Subscriptions',
                       active: location.startsWith('/subscriptions'),
-                      onTap: () => context.go('/subscriptions'),
+                      onTap: () => context.push('/subscriptions'),
                     ),
                     _SidebarItem(
                       icon: Icons.forum_rounded,
                       label: 'Q&A Discussions',
                       active: location.startsWith('/workspace'),
-                      onTap: () => context.go('/workspace'),
+                      onTap: () => context.push('/workspace'),
+                    ),
+                    _SidebarItem(
+                      icon: Icons.person_outline_rounded,
+                      label: 'My Profile',
+                      active: location.startsWith('/profile'),
+                      onTap: () => context.push('/profile'),
                     ),
                     if (isTeacher)
                       _SidebarItem(
                         icon: Icons.co_present_rounded,
                         label: 'Attendance Logs',
                         active: location.startsWith('/teach/attendance'),
-                        onTap: () => context.go('/teach/attendance'),
+                        onTap: () => context.push('/teach/attendance'),
                       ),
                   ],
                 ],
@@ -499,7 +629,7 @@ class _DesktopSidebar extends StatelessWidget {
                   children: [
                     Expanded(
                       child: InkWell(
-                        onTap: () => context.go('/profile'),
+                        onTap: () => context.push('/profile'),
                         borderRadius: BorderRadius.circular(8),
                         child: Row(
                           children: [
@@ -539,8 +669,13 @@ class _DesktopSidebar extends StatelessWidget {
                     ),
                     IconButton(
                       onPressed: () async {
-                        await context.read<AuthProvider>().logout();
-                        if (context.mounted) context.go('/');
+                        final confirm = await _showLogoutConfirmationDialog(context);
+                        if (confirm) {
+                          if (context.mounted) {
+                            await context.read<AuthProvider>().logout();
+                            if (context.mounted) context.go('/');
+                          }
+                        }
                       },
                       icon: Icon(
                         Icons.logout_rounded,
@@ -579,7 +714,9 @@ class _SidebarItem extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2.0),
       child: InkWell(
-        onTap: onTap,
+        onTap: () {
+          onTap();
+        },
         borderRadius: BorderRadius.circular(AppRadius.md),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -684,11 +821,14 @@ class _MobileAppBar extends StatelessWidget implements PreferredSizeWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final showText = user != null ? screenWidth > 340 : screenWidth > 430;
 
     return AppBar(
       backgroundColor: isDark ? AppColors.darkSurface : AppColors.surface,
       elevation: 0,
       centerTitle: false,
+      titleSpacing: 8,
       leading: IconButton(
         icon: const Icon(Icons.menu_rounded),
         onPressed: () {
@@ -700,24 +840,38 @@ class _MobileAppBar extends StatelessWidget implements PreferredSizeWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 28,
-              height: 28,
-              decoration: BoxDecoration(
-                gradient: kBrandGradient,
-                borderRadius: BorderRadius.circular(8),
+            const AppLogo(size: 32),
+            if (showText) ...[
+              const SizedBox(width: 8),
+              Flexible(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Edu',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        color: isDark ? const Color(0xFFE5E9F2) : const Color(0xFF0F172A),
+                        fontFamily: GoogleFonts.inter().fontFamily,
+                      ),
+                    ),
+                    ShaderMask(
+                      shaderCallback: (bounds) => kBrandGradient.createShader(bounds),
+                      child: Text(
+                        'Meet',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                          fontFamily: GoogleFonts.inter().fontFamily,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              alignment: Alignment.center,
-              child: const Icon(Icons.school_rounded, color: Colors.white, size: 14),
-            ),
-            const SizedBox(width: 8),
-            const Text(
-              'EduMeet',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
+            ],
           ],
         ),
       ),
@@ -758,11 +912,13 @@ class _MobileBottomNav extends StatelessWidget {
   final User? user;
   final bool isTeacher;
   final String location;
+  final StatefulNavigationShell? navigationShell;
 
   const _MobileBottomNav({
     required this.user,
     required this.isTeacher,
     required this.location,
+    this.navigationShell,
   });
 
   @override
@@ -772,35 +928,65 @@ class _MobileBottomNav extends StatelessWidget {
       _BottomNavItem(
         icon: Icons.home_rounded,
         label: 'Home',
-        active: location == '/',
-        onTap: () => context.go('/'),
+        active: navigationShell != null ? navigationShell!.currentIndex == 0 : (location == '/' || location == '/home'),
+        onTap: () {
+          if (navigationShell != null) {
+            navigationShell!.goBranch(0);
+          } else {
+            context.go('/home');
+          }
+        },
       ),
       _BottomNavItem(
         icon: Icons.explore_rounded,
         label: 'Catalog',
-        active: location.startsWith('/catalog'),
-        onTap: () => context.go('/catalog'),
+        active: navigationShell != null ? navigationShell!.currentIndex == 1 : location.startsWith('/catalog'),
+        onTap: () {
+          if (navigationShell != null) {
+            navigationShell!.goBranch(1);
+          } else {
+            context.go('/catalog');
+          }
+        },
       ),
       if (user != null && !isTeacher)
         _BottomNavItem(
           icon: Icons.library_books_rounded,
           label: 'Library',
-          active: location.startsWith('/library'),
-          onTap: () => context.go('/library'),
+          active: navigationShell != null ? navigationShell!.currentIndex == 2 : location.startsWith('/library'),
+          onTap: () {
+            if (navigationShell != null) {
+              navigationShell!.goBranch(2);
+            } else {
+              context.go('/library');
+            }
+          },
         ),
       if (isTeacher)
         _BottomNavItem(
           icon: Icons.dashboard_rounded,
           label: 'Teach',
-          active: location.startsWith('/teach'),
-          onTap: () => context.go('/teach'),
+          active: navigationShell != null ? navigationShell!.currentIndex == 3 : location.startsWith('/teach'),
+          onTap: () {
+            if (navigationShell != null) {
+              navigationShell!.goBranch(3);
+            } else {
+              context.go('/teach');
+            }
+          },
         ),
       if (user != null)
         _BottomNavItem(
           icon: Icons.notifications_none_rounded,
           label: 'Alerts',
-          active: location.startsWith('/notifications'),
-          onTap: () => context.go('/notifications'),
+          active: navigationShell != null ? navigationShell!.currentIndex == 4 : location.startsWith('/notifications'),
+          onTap: () {
+            if (navigationShell != null) {
+              navigationShell!.goBranch(4);
+            } else {
+              context.go('/notifications');
+            }
+          },
         ),
     ];
 
@@ -851,7 +1037,10 @@ class _BottomNavTile extends StatelessWidget {
       label: item.label,
       button: true,
       child: GestureDetector(
-        onTap: item.onTap,
+        onTap: () {
+          SoundService.playClick();
+          item.onTap();
+        },
         behavior: HitTestBehavior.opaque,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
@@ -899,11 +1088,17 @@ class _AvatarMenu extends StatelessWidget {
       color: isDark ? AppColors.darkSurface : AppColors.surface,
       elevation: 8,
       onSelected: (value) async {
+        if (value == 'profile') context.push('/profile');
         if (value == 'library') context.go('/library');
-        if (value == 'notifications') context.go('/notifications');
+        if (value == 'notifications') context.push('/notifications');
         if (value == 'logout') {
-          await context.read<AuthProvider>().logout();
-          if (context.mounted) context.go('/');
+          final confirm = await _showLogoutConfirmationDialog(context);
+          if (confirm) {
+            if (context.mounted) {
+              await context.read<AuthProvider>().logout();
+              if (context.mounted) context.go('/');
+            }
+          }
         }
       },
       itemBuilder: (context) => [
@@ -924,6 +1119,13 @@ class _AvatarMenu extends StatelessWidget {
           ),
         ),
         const PopupMenuDivider(),
+        const PopupMenuItem(value: 'profile', child: Row(
+          children: [
+            Icon(Icons.person_outline_rounded, size: 18),
+            SizedBox(width: 10),
+            Text('My Profile'),
+          ],
+        )),
         if (showLibrary)
           const PopupMenuItem(value: 'library', child: Text('My Library')),
         const PopupMenuItem(value: 'notifications', child: Text('Notifications')),
@@ -976,4 +1178,53 @@ class ThemeToggle extends StatelessWidget {
       ),
     );
   }
+}
+
+Future<bool> _showLogoutConfirmationDialog(BuildContext context) async {
+  final isDark = Theme.of(context).brightness == Brightness.dark;
+  return await showDialog<bool>(
+    context: context,
+    builder: (BuildContext context) {
+      return AlertDialog(
+        backgroundColor: isDark ? AppColors.darkSurface : AppColors.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
+        title: Text(
+          'Log Out',
+          style: TextStyle(
+            color: isDark ? Colors.white : AppColors.textPrimary,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        content: Text(
+          'Are you sure you want to log out?',
+          style: TextStyle(
+            color: isDark ? Colors.white70 : AppColors.textSecondary,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: Text(
+              'No',
+              style: TextStyle(
+                color: isDark ? Colors.white60 : AppColors.textSecondary,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text(
+              'Yes',
+              style: TextStyle(
+                color: AppColors.error,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ],
+      );
+    },
+  ) ?? false;
 }

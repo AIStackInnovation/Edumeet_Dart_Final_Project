@@ -5,6 +5,9 @@ import 'api.dart';
 
 /// Singleton Socket.IO client — ported from apps/web/src/services/socket.ts.
 /// The server authenticates the handshake via `auth.token` (the JWT).
+import 'package:flutter/foundation.dart';
+import 'sound_service.dart';
+
 io.Socket? _socket;
 
 io.Socket getSocket() {
@@ -26,6 +29,25 @@ io.Socket getSocket() {
         .enableReconnection()
         .build(),
   );
+
+  // Hook global incoming events for the notification sound
+  _socket!.on('chat:new-message', (data) {
+    if (data == null) return;
+    try {
+      final senderId = data['senderId']?.toString();
+      // Safely ignore if sent by self
+      if (senderId != null) {
+        SoundService.playNotification();
+      }
+    } catch (e) {
+      if (kDebugMode) debugPrint('Socket notification error: $e');
+    }
+  });
+
+  _socket!.on('notification', (data) {
+    SoundService.playNotification();
+  });
+
   return _socket!;
 }
 

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
+import 'package:google_fonts/google_fonts.dart';
 
 import '../../models/models.dart';
 import '../../services/courses_api.dart';
@@ -13,6 +15,7 @@ import '../../widgets/aurora_background.dart';
 import '../../widgets/badge.dart';
 import '../../widgets/glass_card.dart';
 import '../../widgets/navbar.dart';
+import '../../services/socket_service.dart';
 
 import '../../widgets/spinner.dart';
 import '../../widgets/toast.dart';
@@ -31,52 +34,244 @@ class _TeacherDashboardState extends State<TeacherDashboard> {
   bool _loading = true;
   bool _creating = false;
 
+  int _totalStudents = 0;
+  int _liveToday = 0;
+  int _pendingReviews = 0;
+  double _revenue = 0.0;
+  List<dynamic> _studentsList = [];
+  final Map<String, double> _courseRevenue = {};
+
   @override
   void initState() {
     super.initState();
     _load();
+    _listenSocket();
+  }
+
+  void _listenSocket() {
+    try {
+      final s = getSocket();
+      s.on('connect', (_) {
+        if (mounted) _load();
+      });
+      s.on('reconnect', (_) {
+        if (mounted) _load();
+      });
+      s.on('course:created', (_) {
+        if (mounted) _load();
+      });
+      s.on('course:updated', (_) {
+        if (mounted) _load();
+      });
+      s.on('course:deleted', (_) {
+        if (mounted) _load();
+      });
+      s.on('submission:created', (_) {
+        setState(() {
+          _pendingReviews += 1;
+        });
+      });
+      s.on('submission:replaced', (_) {
+        // replaced/resubmitted does not affect pending count
+      });
+      s.on('submission:graded', (_) {
+        setState(() {
+          if (_pendingReviews > 0) _pendingReviews -= 1;
+        });
+      });
+      s.on('lecture:status:changed', (data) {
+        if (data is Map) {
+          final courseId = data['courseId']?.toString();
+          if (_courses.any((c) => c.id == courseId)) {
+            final status = data['status']?.toString();
+            if (status == 'LIVE') {
+              setState(() {
+                _liveToday += 1;
+              });
+            } else if (status == 'ENDED') {
+              setState(() {
+                if (_liveToday > 0) _liveToday -= 1;
+              });
+            }
+          }
+        }
+      });
+    } catch (e) {
+      debugPrint('[Socket] TeacherDashboard error: $e');
+    }
+  }
+
+  void _subscribeToCourseSubscriptions() {
+    try {
+      final s = getSocket();
+      for (final c in _courses) {
+        s.off('subscription:changed:${c.id}');
+        s.on('subscription:changed:${c.id}', _onSubscriptionChanged);
+      }
+    } catch (e) {
+      debugPrint('[Socket] Subscriptions subscribe error: $e');
+    }
+  }
+
+  void _onSubscriptionChanged(dynamic data) {
+    if (!mounted) return;
+    if (data is Map) {
+      final courseId = data['courseId']?.toString();
+      final stats = data['stats'] as Map?;
+      final rosterDelta = data['rosterDelta'] as Map?;
+
+      if (stats != null) {
+        final newRevThisMonth = (double.tryParse(stats['revenueThisMonth']?.toString() ?? '') ?? 0.0) / 100.0;
+        _courseRevenue[courseId ?? ''] = newRevThisMonth;
+        
+        setState(() {
+          _revenue = _courseRevenue.values.fold<double>(0.0, (sum, val) => sum + val);
+        });
+      }
+
+      if (rosterDelta != null) {
+        final type = rosterDelta['type']?.toString();
+        final subMap = rosterDelta['subscriber'] as Map?;
+        if (subMap != null) {
+          final sId = subMap['studentId']?.toString();
+          
+          setState(() {
+            final index = _studentsList.indexWhere((s) => s['userId'] == sId);
+            
+            if (type == 'added') {
+              if (index == -1) {
+                _studentsList.add({
+                  'userId': sId,
+                  'name': subMap['student']?['name'] ?? '',
+                  'avatarUrl': subMap['student']?['avatarUrl'] ?? subMap['student']?['avatarColor'],
+                  'avatarColor': subMap['student']?['avatarColor'],
+                  'courses': [
+                    {
+                      'courseId': courseId,
+                      'title': _courses.firstWhere((c) => c.id == courseId, orElse: () => Course(id: '', teacherId: '', title: '', category: '', level: '', priceCents: 0, isPublished: false)).title,
+                      'status': subMap['status'],
+                      'expiresAt': subMap['expiresAt']
+                    }
+                  ]
+                });
+                _totalStudents += 1;
+              } else {
+                final coursesList = List<dynamic>.from(_studentsList[index]['courses'] ?? []);
+                if (!coursesList.any((c) => c['courseId'] == courseId)) {
+                  coursesList.add({
+                    'courseId': courseId,
+                    'title': _courses.firstWhere((c) => c.id == courseId, orElse: () => Course(id: '', teacherId: '', title: '', category: '', level: '', priceCents: 0, isPublished: false)).title,
+                    'status': subMap['status'],
+                    'expiresAt': subMap['expiresAt']
+                  });
+                  _studentsList[index]['courses'] = coursesList;
+                }
+              }
+            } else if (type == 'updated') {
+              if (index != -1) {
+                final coursesList = List<Map<String, dynamic>>.from(
+                  (_studentsList[index]['courses'] as List?)?.map((x) => Map<String, dynamic>.from(x)) ?? []
+                );
+                final cIdx = coursesList.indexWhere((c) => c['courseId'] == courseId);
+                if (cIdx != -1) {
+                  coursesList[cIdx]['status'] = subMap['status'];
+                  coursesList[cIdx]['expiresAt'] = subMap['expiresAt'];
+                } else {
+                  coursesList.add({
+                    'courseId': courseId,
+                    'title': _courses.firstWhere((c) => c.id == courseId, orElse: () => Course(id: '', teacherId: '', title: '', category: '', level: '', priceCents: 0, isPublished: false)).title,
+                    'status': subMap['status'],
+                    'expiresAt': subMap['expiresAt']
+                  });
+                }
+                _studentsList[index]['courses'] = coursesList;
+              }
+            } else if (type == 'removed') {
+              if (index != -1) {
+                final coursesList = List<dynamic>.from(_studentsList[index]['courses'] ?? []);
+                coursesList.removeWhere((c) => c['courseId'] == courseId);
+                if (coursesList.isEmpty) {
+                  _studentsList.removeAt(index);
+                  if (_totalStudents > 0) _totalStudents -= 1;
+                } else {
+                  _studentsList[index]['courses'] = coursesList;
+                }
+              }
+            }
+          });
+        }
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    try {
+      final s = getSocket();
+      s.off('connect');
+      s.off('reconnect');
+      s.off('course:created');
+      s.off('course:updated');
+      s.off('course:deleted');
+      s.off('submission:created');
+      s.off('submission:replaced');
+      s.off('submission:graded');
+      s.off('lecture:status:changed');
+      for (final c in _courses) {
+        s.off('subscription:changed:${c.id}');
+      }
+    } catch (_) {}
+    super.dispose();
   }
 
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
       final courses = await CoursesApi.mineTeaching();
+      final overview = await CoursesApi.getTeacherOverview();
+      final students = await CoursesApi.getTeacherStudents();
+      
       if (!mounted) return;
+
+      _courseRevenue.clear();
+      for (final c in courses) {
+        _courseRevenue[c.id] = (c.revenueThisMonth ?? 0.0) / 100.0;
+      }
+
       setState(() {
         _courses = courses;
+        _totalStudents = int.tryParse(overview['totalStudents']?.toString() ?? '') ?? 0;
+        _liveToday = int.tryParse(overview['liveToday']?.toString() ?? '') ?? 0;
+        _pendingReviews = int.tryParse(overview['pendingReviews']?.toString() ?? '') ?? 0;
+        _revenue = (double.tryParse(overview['revenue']?.toString() ?? '') ?? 0.0) / 100.0;
+        _studentsList = students;
         _loading = false;
       });
+      _subscribeToCourseSubscriptions();
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  int get _totalStudents => _courses.fold<int>(
-      0, (sum, c) => sum + (c.count?.enrollments ?? c.students.length));
-  int get _totalLectures => _courses.fold<int>(
-      0, (sum, c) => sum + (c.count?.lectures ?? c.lectures.length));
-
-  List<Lecture> get _allLectures {
-    final list = <Lecture>[];
-    for (final c in _courses) {
-      list.addAll(c.lectures);
-    }
-    return list;
+  void _showStudentsSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) {
+        return _StudentsBottomSheet(
+          initialStudents: _studentsList,
+          courses: _courses,
+        );
+      },
+    );
   }
 
   Future<void> _createCourse() async {
-    final isMobile = MediaQuery.sizeOf(context).width < 600;
-    final result = isMobile
-        ? await showModalBottomSheet<Map<String, dynamic>>(
-            context: context,
-            isScrollControlled: true,
-            backgroundColor: Colors.transparent,
-            builder: (_) => const _CreateCourseDialog(),
-          )
-        : await showDialog<Map<String, dynamic>>(
-            context: context,
-            builder: (_) => const _CreateCourseDialog(),
-          );
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => const _CreateCourseDialog(),
+    );
     if (result == null) return;
     setState(() => _creating = true);
     try {
@@ -94,56 +289,55 @@ class _TeacherDashboardState extends State<TeacherDashboard> {
 
   @override
   Widget build(BuildContext context) {
-    return AppScaffold(
-      body: AuroraBackground(
-        child: _loading
-            ? const Center(child: Spinner(size: 32))
-            : SingleChildScrollView(
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return AuroraBackground(
+      child: _loading
+          ? const Center(child: Spinner(size: 32))
+          : SingleChildScrollView(
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 1040),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // ── Gradient header ─────────────────────────────
+                      // ── Compact Header ─────────────────────────────
                       LayoutBuilder(builder: (ctx, bc) {
                         final pad = responsivePadding(context);
                         final hPad = pad.horizontal / 2;
+                        final todayStr = DateFormat('EEEE, MMMM d').format(DateTime.now());
                         return Container(
                           width: double.infinity,
-                          decoration: BoxDecoration(
-                              gradient: kBrandGradient),
-                          padding: EdgeInsets.fromLTRB(
-                              hPad, 24, hPad, 24),
+                          height: 72,
+                          decoration: BoxDecoration(gradient: kBrandGradient),
+                          padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 12),
                           child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              const Expanded(
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      'Teacher Dashboard',
-                                      style: TextStyle(
-                                        fontSize: 22,
-                                        fontWeight: FontWeight.w700,
-                                        color: Colors.white,
-                                      ),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Text(
+                                    'Teacher Overview',
+                                    style: TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.white,
                                     ),
-                                    SizedBox(height: 4),
-                                    Text(
-                                      'Manage your courses and students.',
-                                      style: TextStyle(
-                                          color: Colors.white70,
-                                          fontSize: 13),
+                                  ),
+                                  Text(
+                                    todayStr,
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 12,
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(width: 12),
                               AppButton(
                                 icon: Icons.add,
                                 variant: ButtonVariant.secondary,
+                                size: ButtonSize.sm,
                                 loading: _creating,
                                 onPressed: _createCourse,
                                 child: const Text('New course'),
@@ -158,42 +352,50 @@ class _TeacherDashboardState extends State<TeacherDashboard> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            // ── Stat cards row ──────────────────────
+                            // ── Stat cards block ──────────────────────
                             ResponsiveBuilder(
                               builder: (ctx, size, bc) {
                                 final cards = [
                                   _StatCard(
-                                    label: 'Courses',
-                                    value: '${_courses.length}',
-                                    icon: Icons.menu_book_rounded,
-                                    color: AppColors.primaryNavy,
-                                    index: 0,
-                                  ),
-                                  _StatCard(
-                                    label: 'Students',
+                                    label: 'Total Students',
                                     value: '$_totalStudents',
                                     icon: Icons.groups_rounded,
-                                    color: AppColors.primaryBlue,
+                                    color: AppColors.primaryNavy,
+                                    index: 0,
+                                    onTap: _showStudentsSheet,
+                                  ),
+                                  _StatCard(
+                                    label: 'Live Today',
+                                    value: '$_liveToday',
+                                    icon: Icons.sensors_rounded,
+                                    color: AppColors.successOf(context),
                                     index: 1,
                                   ),
                                   _StatCard(
-                                    label: 'Lectures',
-                                    value: '$_totalLectures',
-                                    icon: Icons.play_lesson_rounded,
-                                    color: AppColors.green500,
+                                    label: 'Pending Reviews',
+                                    value: '$_pendingReviews',
+                                    icon: Icons.pending_actions_rounded,
+                                    color: AppColors.warningOf(context),
                                     index: 2,
+                                  ),
+                                  _StatCard(
+                                    label: 'Revenue',
+                                    value: '${_revenue.toInt()}',
+                                    isCurrency: true,
+                                    icon: Icons.payments_rounded,
+                                    color: AppColors.primaryBlue,
+                                    index: 3,
                                   ),
                                 ];
                                 if (size == ScreenSize.mobile) {
-                                  return Column(
-                                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                                    children: [
-                                      cards[0],
-                                      const SizedBox(height: 10),
-                                      cards[1],
-                                      const SizedBox(height: 10),
-                                      cards[2],
-                                    ],
+                                  return GridView.count(
+                                    shrinkWrap: true,
+                                    physics: const NeverScrollableScrollPhysics(),
+                                    crossAxisCount: 2,
+                                    crossAxisSpacing: 10,
+                                    mainAxisSpacing: 10,
+                                    childAspectRatio: 2.1,
+                                    children: cards,
                                   );
                                 }
                                 return Row(
@@ -203,9 +405,80 @@ class _TeacherDashboardState extends State<TeacherDashboard> {
                                     Expanded(child: cards[1]),
                                     const SizedBox(width: 10),
                                     Expanded(child: cards[2]),
+                                    const SizedBox(width: 10),
+                                    Expanded(child: cards[3]),
                                   ],
                                 );
                               },
+                            ),
+
+                            const SizedBox(height: 24),
+
+                            // ── Quick Actions Row ──────────────────────
+                            Text(
+                              'Quick Actions',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: isDark ? Colors.white : AppColors.primaryNavy,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                  child: _QuickActionButton(
+                                    label: 'New Lecture',
+                                    icon: Icons.add_to_photos_rounded,
+                                    color: const Color(0xFF6366F1),
+                                    onTap: () {
+                                      if (_courses.isNotEmpty) {
+                                        context.push('/teach/courses/${_courses.first.id}');
+                                      } else {
+                                        toast.info('Create a course first');
+                                      }
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: _QuickActionButton(
+                                    label: 'Assignment',
+                                    icon: Icons.add_task_rounded,
+                                    color: const Color(0xFF10B981),
+                                    onTap: () {
+                                      context.push('/assignments');
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: _QuickActionButton(
+                                    label: 'Go Live',
+                                    icon: Icons.sensors_rounded,
+                                    color: const Color(0xFFEF4444),
+                                    onTap: () {
+                                      if (_courses.isNotEmpty) {
+                                        context.push('/teach/courses/${_courses.first.id}');
+                                      } else {
+                                        toast.info('Create a course first');
+                                      }
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: _QuickActionButton(
+                                    label: 'Plans',
+                                    icon: Icons.card_membership_rounded,
+                                    color: const Color(0xFFF59E0B),
+                                    onTap: () {
+                                      context.push('/subscriptions');
+                                    },
+                                  ),
+                                ),
+                              ],
                             ),
 
                             const SizedBox(height: 28),
@@ -218,9 +491,9 @@ class _TeacherDashboardState extends State<TeacherDashboard> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      'Your Courses',
+                                      'My Courses',
                                       style: TextStyle(
-                                        fontSize: 18,
+                                        fontSize: 15,
                                         fontWeight: FontWeight.w700,
                                         color: isDark ? Colors.white : AppColors.primaryNavy,
                                       ),
@@ -287,7 +560,6 @@ class _TeacherDashboardState extends State<TeacherDashboard> {
                 ),
               ),
             ),
-      ),
     );
   }
 }
@@ -302,6 +574,8 @@ class _StatCard extends StatelessWidget {
   final IconData icon;
   final Color color;
   final int index;
+  final bool isCurrency;
+  final VoidCallback? onTap;
 
   const _StatCard({
     required this.label,
@@ -309,6 +583,8 @@ class _StatCard extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.index,
+    this.isCurrency = false,
+    this.onTap,
   });
 
   @override
@@ -317,16 +593,57 @@ class _StatCard extends StatelessWidget {
     return ResponsiveBuilder(
       builder: (context, size, _) {
         final isMobile = size == ScreenSize.mobile;
-        final paddingVal = isMobile ? 14.0 : 18.0;
-        final iconBoxSize = isMobile ? 38.0 : 40.0;
-        final iconSizeVal = isMobile ? 20.0 : 22.0;
-        final valueFontSize = isMobile ? 20.0 : 26.0;
-        final labelFontSize = isMobile ? 12.0 : 13.0;
-        final spacingVal = isMobile ? 8.0 : 14.0;
+        final paddingVal = isMobile ? 8.0 : 18.0;
+        final iconBoxSize = isMobile ? 30.0 : 40.0;
+        final iconSizeVal = isMobile ? 16.0 : 22.0;
+        final valueFontSize = isMobile ? 16.0 : 26.0;
+        final labelFontSize = isMobile ? 11.0 : 13.0;
+        final spacingVal = isMobile ? 6.0 : 14.0;
 
-        return GlassCard(
+        Widget countText = isCurrency
+            ? Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Text(
+                    '₹',
+                    style: TextStyle(
+                      fontSize: valueFontSize * 0.8,
+                      fontWeight: FontWeight.w800,
+                      color: color,
+                    ),
+                  ),
+                  CountUpText(
+                    value: numValue,
+                    style: TextStyle(
+                      fontSize: valueFontSize,
+                      fontWeight: FontWeight.w800,
+                      color: color,
+                    ),
+                    formatter: (val) {
+                      final formatter = NumberFormat.currency(
+                        locale: 'en_IN',
+                        symbol: '',
+                        decimalDigits: 0,
+                      );
+                      return formatter.format(val).trim();
+                    },
+                  ),
+                ],
+              )
+            : CountUpText(
+                value: numValue,
+                style: TextStyle(
+                  fontSize: valueFontSize,
+                  fontWeight: FontWeight.w800,
+                  color: color,
+                ),
+              );
+
+        Widget cardContent = GlassCard(
           padding: EdgeInsets.all(paddingVal),
-          radius: AppRadius.lg,
+          radius: AppRadius.md,
           child: isMobile
               ? Row(
                   children: [
@@ -334,28 +651,21 @@ class _StatCard extends StatelessWidget {
                       width: iconBoxSize,
                       height: iconBoxSize,
                       decoration: BoxDecoration(
-                        color: color.withValues(alpha: 0.12),
+                        color: color.withAlpha(30),
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Icon(icon, color: color, size: iconSizeVal),
                     ),
-                    const SizedBox(width: 16),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          CountUpText(
-                            value: numValue,
-                            style: TextStyle(
-                              fontSize: valueFontSize,
-                              fontWeight: FontWeight.w800,
-                              color: color,
-                            ),
-                          ),
+                          countText,
                           Text(
                             label,
                             style: TextStyle(
-                              color: AppColors.ink500,
+                              color: AppColors.secondaryTextOf(context),
                               fontSize: labelFontSize,
                             ),
                           ),
@@ -371,31 +681,33 @@ class _StatCard extends StatelessWidget {
                       width: iconBoxSize,
                       height: iconBoxSize,
                       decoration: BoxDecoration(
-                        color: color.withValues(alpha: 0.12),
+                        color: color.withAlpha(30),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Icon(icon, color: color, size: iconSizeVal),
                     ),
                     SizedBox(height: spacingVal),
-                    // Count-up animation using CountUpText from motion.dart
-                    CountUpText(
-                      value: numValue,
-                      style: TextStyle(
-                        fontSize: valueFontSize,
-                        fontWeight: FontWeight.w800,
-                        color: color,
-                      ),
-                    ),
+                    countText,
                     Text(
                       label,
                       style: TextStyle(
-                        color: AppColors.ink500,
+                        color: AppColors.secondaryTextOf(context),
                         fontSize: labelFontSize,
                       ),
                     ),
                   ],
                 ),
         );
+
+        if (onTap != null) {
+          cardContent = GestureDetector(
+            onTap: onTap,
+            behavior: HitTestBehavior.opaque,
+            child: cardContent,
+          );
+        }
+
+        return cardContent;
       },
     )
     .animate(delay: Motion.stagger * index)
@@ -405,6 +717,58 @@ class _StatCard extends StatelessWidget {
       end: 0,
       duration: Motion.slow,
       curve: Motion.standard,
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Quick Action Button
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _QuickActionButton extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final Color color;
+  final VoidCallback onTap;
+
+  const _QuickActionButton({
+    required this.label,
+    required this.icon,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(AppRadius.md),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+        decoration: BoxDecoration(
+          color: color.withAlpha(24),
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          border: Border.all(color: color.withAlpha(48)),
+        ),
+        child: Column(
+          children: [
+            Icon(icon, color: color, size: 24),
+            const SizedBox(height: 6),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: isDark ? Colors.white70 : AppColors.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -429,6 +793,9 @@ class _TeacherCourseRowState extends State<_TeacherCourseRow> {
   @override
   Widget build(BuildContext context) {
     final c = widget.course;
+    final isLive = c.lectures.any((l) => l.status == LectureStatus.live);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
@@ -441,68 +808,69 @@ class _TeacherCourseRowState extends State<_TeacherCourseRow> {
               ? Matrix4.translationValues(0, -2, 0)
               : Matrix4.identity(),
           child: GlassCard(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(12),
             radius: AppRadius.lg,
             boxShadow: _hover ? AppShadows.cardHover : AppShadows.card,
             child: Row(
               children: [
-                SizedBox(
-                  width: 52,
-                  height: 52,
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
                   child: const CourseThumbPlaceholder(
-                    height: 52,
-                    width: 52,
+                    height: 56,
+                    width: 56,
                     icon: Icons.school_rounded,
                   ),
                 ),
-                const SizedBox(width: 14),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(
                         children: [
-                          Flexible(
-                            child: Builder(
-                              builder: (context) {
-                                final isDark = Theme.of(context).brightness == Brightness.dark;
-                                return Text(
-                                  c.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w700,
-                                    color: isDark ? Colors.white : AppColors.primaryNavy,
-                                  ),
-                                );
-                              }
+                          Expanded(
+                            child: Text(
+                              c.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: isDark ? Colors.white : AppColors.primaryNavy,
+                              ),
                             ),
                           ),
                           const SizedBox(width: 8),
-                          AppBadge(
-                            c.isPublished ? 'Published' : 'Draft',
-                            tone: c.isPublished
-                                ? BadgeTone.success
-                                : BadgeTone.neutral,
-                          ),
+                          if (isLive)
+                            const AppBadge(
+                              'LIVE',
+                              tone: BadgeTone.danger,
+                            )
+                          else
+                            AppBadge(
+                              c.isPublished ? 'Published' : 'Draft',
+                              tone: c.isPublished
+                                  ? BadgeTone.success
+                                  : BadgeTone.neutral,
+                            ),
                         ],
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '${c.count?.lectures ?? c.lectures.length} lectures · ${c.count?.enrollments ?? c.students.length} students',
-                        style: const TextStyle(
-                          fontSize: 13,
-                          color: AppColors.ink500,
+                        '${c.count?.enrollments ?? c.students.length} students · ${c.count?.lectures ?? c.lectures.length} lectures',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppColors.secondaryTextOf(context),
                         ),
                       ),
                     ],
                   ),
                 ),
+                const SizedBox(width: 8),
                 Icon(
-                  Icons.edit_outlined,
-                  color: _hover ? AppColors.primaryBlue : AppColors.ink400,
-                  size: 20,
+                  Icons.chevron_right_rounded,
+                  color: isDark ? Colors.white54 : AppColors.ink400,
+                  size: 22,
                 ),
               ],
             ),
@@ -605,56 +973,10 @@ class _CreateCourseDialogState extends State<_CreateCourseDialog> {
       ),
     ];
 
-    if (isMobile) {
-      return Container(
-        decoration: BoxDecoration(
-          color: isDark ? AppColors.darkSurface : AppColors.surface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(AppRadius.xl2)),
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 20),
-                decoration: BoxDecoration(
-                  color: isDark ? AppColors.darkBorder : AppColors.border,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-            Text(
-              'Create a course',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w700,
-                color: isDark ? Colors.white : AppColors.primaryNavy,
-              ),
-            ),
-            const SizedBox(height: 16),
-            Flexible(
-              child: SingleChildScrollView(
-                child: dialogBody,
-              ),
-            ),
-            const SizedBox(height: 24),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: actionsList,
-            ),
-          ],
-        ),
-      );
-    }
-
     return AlertDialog(
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadius.xl)),
-      backgroundColor: isDark ? const Color(0xFF1E243A) : AppColors.surface,
+      backgroundColor: AppColors.surfaceOf(context),
       title: Text(
         'Create a course',
         style: TextStyle(
@@ -664,7 +986,9 @@ class _CreateCourseDialogState extends State<_CreateCourseDialog> {
       ),
       content: SizedBox(
         width: 380,
-        child: dialogBody,
+        child: SingleChildScrollView(
+          child: dialogBody,
+        ),
       ),
       actions: actionsList,
     ).animate().scale(
@@ -673,5 +997,260 @@ class _CreateCourseDialogState extends State<_CreateCourseDialog> {
           duration: Motion.base,
           curve: Motion.emphasized,
         );
+  }
+}
+
+class _StudentsBottomSheet extends StatefulWidget {
+  final List<dynamic> initialStudents;
+  final List<Course> courses;
+
+  const _StudentsBottomSheet({
+    required this.initialStudents,
+    required this.courses,
+  });
+
+  @override
+  State<_StudentsBottomSheet> createState() => _StudentsBottomSheetState();
+}
+
+class _StudentsBottomSheetState extends State<_StudentsBottomSheet> {
+  final _searchController = TextEditingController();
+  String _query = '';
+  final Set<String> _expandedStudents = {};
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    
+    final filteredStudents = widget.initialStudents.where((s) {
+      final name = (s['name'] ?? '').toString().toLowerCase();
+      return name.contains(_query.toLowerCase());
+    }).toList();
+
+    return Container(
+      height: MediaQuery.of(context).size.height * 0.85,
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF111827) : Colors.white,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      child: Column(
+        children: [
+          const SizedBox(height: 8),
+          Center(
+            child: Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: isDark ? Colors.white24 : Colors.black12,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+          
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Students (${filteredStudents.length})',
+                  style: GoogleFonts.inter(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                    color: isDark ? Colors.white : AppColors.textPrimary,
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+          ),
+          
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: TextField(
+              controller: _searchController,
+              onChanged: (val) {
+                setState(() {
+                  _query = val;
+                });
+              },
+              style: const TextStyle(fontSize: 13),
+              decoration: InputDecoration(
+                hintText: 'Search by student name...',
+                prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+            ),
+          ),
+          
+          Expanded(
+            child: filteredStudents.isEmpty
+                ? Center(
+                    child: Text(
+                      'No students yet',
+                      style: GoogleFonts.inter(
+                        color: AppColors.secondaryTextOf(context),
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: filteredStudents.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 12),
+                    itemBuilder: (context, index) {
+                      final s = filteredStudents[index];
+                      final sId = s['userId']?.toString() ?? '';
+                      final isExpanded = _expandedStudents.contains(sId);
+                      final avatarCol = Color(int.parse(s['avatarColor']?.toString().replaceFirst('#', '0xFF') ?? '0xFF6366F1'));
+                      final coursesList = s['courses'] as List? ?? [];
+
+                      return Card(
+                        margin: EdgeInsets.zero,
+                        color: isDark ? const Color(0xFF1F2937) : const Color(0xFFF9FAFB),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        child: InkWell(
+                          onTap: () {
+                            setState(() {
+                              if (isExpanded) {
+                                _expandedStudents.remove(sId);
+                              } else {
+                                _expandedStudents.add(sId);
+                              }
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(12),
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    CircleAvatar(
+                                      radius: 20,
+                                      backgroundColor: avatarCol.withAlpha(30),
+                                      child: Text(
+                                        (s['name'] ?? '?')[0].toString().toUpperCase(),
+                                        style: TextStyle(color: avatarCol, fontWeight: FontWeight.bold),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            s['name'] ?? '',
+                                            style: GoogleFonts.inter(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 14,
+                                              color: isDark ? Colors.white : AppColors.textPrimary,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 4,
+                                            children: coursesList.map((c) {
+                                              final title = c['title']?.toString() ?? '';
+                                              final status = c['status']?.toString() ?? 'active';
+                                              final expiresAt = c['expiresAt'] != null ? DateTime.tryParse(c['expiresAt'].toString()) : null;
+                                              
+                                              Color chipColor = Colors.green;
+                                              if (status == 'expired') {
+                                                chipColor = Colors.redAccent;
+                                              } else if (expiresAt != null) {
+                                                final days = expiresAt.difference(DateTime.now()).inDays;
+                                                if (days <= 7) {
+                                                  chipColor = Colors.orangeAccent;
+                                                }
+                                              }
+                                              
+                                              return Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                decoration: BoxDecoration(
+                                                  color: chipColor.withAlpha(24),
+                                                  borderRadius: BorderRadius.circular(4),
+                                                  border: Border.all(color: chipColor.withAlpha(60)),
+                                                ),
+                                                child: Text(
+                                                  title,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: GoogleFonts.inter(
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: chipColor,
+                                                  ),
+                                                ),
+                                              );
+                                            }).toList(),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Icon(
+                                      isExpanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                                      color: AppColors.secondaryTextOf(context),
+                                    ),
+                                  ],
+                                ),
+                                if (isExpanded) ...[
+                                  const Divider(height: 16),
+                                  Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: coursesList.map((c) {
+                                      final title = c['title']?.toString() ?? '';
+                                      final expiresAt = c['expiresAt'] != null ? DateTime.tryParse(c['expiresAt'].toString())?.toLocal() : null;
+                                      final expStr = expiresAt != null
+                                          ? '${expiresAt.day}/${expiresAt.month}/${expiresAt.year}'
+                                          : 'Lifetime';
+                                      
+                                      return Padding(
+                                        padding: const EdgeInsets.only(bottom: 6),
+                                        child: Row(
+                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                title,
+                                                style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w500),
+                                              ),
+                                            ),
+                                            Text(
+                                              'Expiry: $expStr',
+                                              style: GoogleFonts.inter(
+                                                fontSize: 11,
+                                                color: AppColors.secondaryTextOf(context),
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      );
+                                    }).toList(),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
   }
 }
